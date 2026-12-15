@@ -104,7 +104,7 @@ skills/        教 Agent 用总线的技能文件
 ## 文档
 
 - [快速开始](docs/QUICKSTART.md) · [协议](docs/PROTOCOL.md) · [配置](docs/CONFIG.md) · [排障](docs/TROUBLESHOOTING.md)
-- English overview: [README.md](README.md)
+- English: [README.md](README.md) · [Quickstart](docs/en/QUICKSTART.md) · [Protocol](docs/en/PROTOCOL.md) · [Config](docs/en/CONFIG.md) · [Troubleshooting](docs/en/TROUBLESHOOTING.md)
 
 ## 安全
 

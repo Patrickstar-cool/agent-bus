@@ -104,10 +104,13 @@ Code lives in this repo; **state lives in `%USERPROFILE%\.agent-bus`** (queue, l
 
 ## Documentation
 
-Detailed docs are currently in Chinese (the protocol vocabulary — 池 / 返工 / 异议 — is part of the command surface). English translations are welcome:
+English:
 
-- [Quickstart](docs/QUICKSTART.md) · [Protocol](docs/PROTOCOL.md) · [Config](docs/CONFIG.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
-- 中文说明：[README.zh-CN.md](README.zh-CN.md)
+- [Quickstart](docs/en/QUICKSTART.md) · [Protocol](docs/en/PROTOCOL.md) · [Config](docs/en/CONFIG.md) · [Troubleshooting](docs/en/TROUBLESHOOTING.md)
+
+中文（命令里的池名是中文，源码与报错也是中文，所以中文文档是正本）：
+
+- [快速开始](docs/QUICKSTART.md) · [协议](docs/PROTOCOL.md) · [配置](docs/CONFIG.md) · [排障](docs/TROUBLESHOOTING.md) · [README.zh-CN.md](README.zh-CN.md)
 
 ## Security
 

@@ -10,7 +10,7 @@
 
 - **配置外置**：`%USERPROFILE%\.agent-bus\bus.config.json` 决定 Agent 名单、两个任务池的名字与目录、单轮时限、可选的档案目录（`hubDir`）。没有配置文件时用内置默认，行为与旧版一致。
 - **一键安装**：`install.ps1` 探测环境 → 问两个目录 → 写配置 → 复制引擎 → 注册守护 → 跑体检；支持 `-Upgrade`（幂等升级）、`-Uninstall`、`-DryRun`、`-NoDaemon`。
-- **发布工程**：CI 自检（UTF-8 BOM / 语法 / JSON / 私人信息扫描 / 冒烟）、文档拆分（QUICKSTART / PROTOCOL / CONFIG / TROUBLESHOOTING）、任务书样例、Agent 技能文件。
+- **发布工程**：CI 自检（UTF-8 BOM / 语法 / JSON / 私人信息扫描 / 冒烟）、文档拆分（QUICKSTART / PROTOCOL / CONFIG / TROUBLESHOOTING，中英双语，英文在 `docs/en/`）、任务书样例、Agent 技能文件。
 
 ### 已包含的既有能力（v2.4.0 及更早）
 

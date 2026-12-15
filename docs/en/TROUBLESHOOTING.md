@@ -1,0 +1,70 @@
+# Troubleshooting Guide (TROUBLESHOOTING)
+
+> Applies to **AGENT-BUS v2.5.0** (Windows 10/11, PowerShell 5.1 or 7). Run the health check first, then look up your symptom in the table.
+> This document only covers diagnosis and repair; **do not hand-edit** `queue\`, `state\` or `ledger.jsonl` — that breaks deduplication, sessions and tracing.
+
+## 0. Start with the ten-second three-check
+
+The installer puts the engine in `%USERPROFILE%\.agent-bus\bin`. Open a PowerShell window:
+
+```powershell
+$bin = Join-Path $env:USERPROFILE '.agent-bus\bin'
+$bus = Join-Path $bin 'agentmsg.ps1'
+
+& $bus version   # 引擎版本；应与 doctor 里的 daemon.version 一致
+& $bus status    # 守护心跳、队列深度、最近 5 条
+& $bus doctor    # overall / issues / warnings
+```
+
+The commands below use only these two variables and never hard-code paths. `agentmsg.ps1` has no subcommand for installing the daemon, so the daemon and autostart rows call `install-daemon.ps1` from the same directory; encoding problems must be fixed by operating on the file bytes directly. The `C:\work\...` in the examples is a placeholder — replace it with your own pool directory (see `bus.config.json`).
+
+## 1. Symptom → likely cause → what to do
+
+| Symptom (what you see) | Likely cause | What to do (commands to copy) |
+|---|---|---|
+| `"overall": "ERROR"` from `doctor`, with `issues` non-empty | Environment-level fault: the daemon is not running, the heartbeat is unhealthy, the daemon version does not match the engine, the core state JSON is corrupt, autostart at boot is missing, `claude.exe` / `codex.exe` cannot be found, or the Codex runner is unavailable | Read the `issues` one by one with `& $bus doctor` — the Chinese hint is the fix; handle them with the matching rows below, and after fixing compare `& $bus version` with `daemon.version` from `doctor` |
+| `"overall": "WARN"` with only `warnings` | Does not block dispatching: `PAUSE` has not been resumed, the DSH desktop app is not running, the old `dsh-dispatch` / `claude-dispatch` skills are still present, a task's session has already run 3 batches, logs exceed 100 MB, or the failure queue has entries (dashboard alerts appear only when `hubDir` is configured) | `& $bus resume` clears PAUSE; `& $bus sessions` finds the tasks that should switch sessions; delete `dsh-dispatch` and `claude-dispatch` under `%USERPROFILE%\.claude\skills\`; clear the rest one by one following the Chinese hints in `warnings` |
+| `daemon.alive=false`, with `daemon.healthReason` set to `守护进程不存在` (the daemon process does not exist) | The daemon is not running, was killed, or the scheduled task did not run; or the machine has not been logged into since installation | `& "$bin\install-daemon.ps1"` (idempotent: registers autostart and the watchdog and brings the daemon up) → `& $bus doctor` to confirm `alive=true` and a single-digit `beatAgeSeconds` (when the installer exits with a non-zero code it prints `healthReason`) |
+| `daemon.alive=true` but `healthy=false`; `healthReason` is `daemon.json 缺失` (daemon.json missing), `daemon.json 损坏或无法解析` (daemon.json corrupt or unparsable) or `心跳已停滞 N 秒` (heartbeat stalled for N seconds) | `state\daemon.json` was not written successfully, the process was killed mid-write, or it hung past the 30-second health line / 90-second watchdog line | `& $bus status` to inspect the `daemon` section; check the tail of `%USERPROFILE%\.agent-bus\logs\daemon-YYYYMMDD.log`; wait one watchdog cycle (≤5 minutes) and run `& $bus doctor` again — a missing, stalled or out-of-date heartbeat triggers a controlled restart; if that still fails, reinstall following the "daemon offline" row; **do not hand-edit or delete `daemon.json`** |
+| `autostart.scheduledTask=false` (or `startupVbs=false`) | The scheduled task was deleted or removed by security software; the installation directory changed; at registration time there was no permission to create the logon trigger, so only the 5-minute trigger remains | `& "$bin\install-daemon.ps1"` → `& $bus doctor` to confirm both are `true` and `taskState` is `Ready` or `Running` |
+| An order sent to DSH fails with `failedPhase=dsh_no_pickup`, and `error` says there was no pickup record within 150 seconds | The DSH desktop app is not running, or the `dsh-external-dispatch` plugin is not loaded; the unclaimed delivery has been withdrawn to `%USERPROFILE%\.dsh\dispatch\cancelled\` | Confirm with `& $bus result -Id <msgId>`; check `endpoints.dshRunning` with `& $bus doctor`; once DSH is running, `& $bus send -From claude -To dsh -Action followup -Parent <msgId> -Cwd C:\work\dsh -Pool 通用任务 -BodyFile .\v2.md -NoWait` |
+| An order sent to Claude fails with `failedPhase=no_pickup`, and `error` says the executor did not write back a pickup status within 180 seconds | `claude.exe` was not found (`endpoints.claudeExe` in `doctor` is empty), Claude Code is not logged in or the CLI is damaged, `%USERPROFILE%\.claude\dispatch` is not writable, or another order is already running in the same session | Check `claudeExe` with `& $bus doctor`; get `nativeLogPath` with `& $bus trace -Id <msgId>`; then look at `%USERPROFILE%\.claude\dispatch\logs\<msgId>.log`; once the CLI is fixed, dispatch again directly (startup-failure cases release the deduplication lock; add `-NewSession` to switch sessions; if `claude` runs in a terminal but `doctor` still reports red, it is because the health check only looks at the VS Code extension directory — go by `failedPhase` and the logs) |
+| A Codex order is not picked up within 180 seconds, and `doctor` reports `Codex runner 不可用：找不到 Python 解释器` (Codex runner unavailable: no Python interpreter found) | None of `python.exe` / `python` / `py.exe` is on PATH; only the Microsoft Store placeholder is installed; Python 3 is not installed | Check `endpoints.codexRunner.python` / `launcher` / `error` with `& $bus doctor`; install Python 3 (tick Add to PATH) and reboot once so the daemon picks up the new PATH, then `& $bus doctor` until `ok=true`, and dispatch again unchanged (the failed order has already released the deduplication lock) |
+| `result -Id <msgId>` shows `status=queued` for a long time | There are earlier orders in the same session (the bus is serial per session, never concurrent); the daemon is not running; `PAUSE` has not been resumed | `& $bus status` to inspect `queue.inbox`, `paused` and `daemon.alive`; if paused, `& $bus resume`; for per-session queueing use `& $bus sessions` to see how many batches are ahead; if the daemon is down, reinstall following the "daemon offline" row; **do not hand-delete `queue\inbox`** |
+| `status=running` for a long time with no receipt | A long task (normal); the executor is stuck; the per-round time limit has not been reached yet (30 minutes for DSH, 90 for Claude/Codex, changeable with `-TimeoutMinutes`) | `& $bus result -Id <msgId>` to check the status; `& $bus trace -Id <msgId>` to check the tail of `nativeLogPath`; the limit wraps the round up automatically (landing as `partial` or `error+timeout`, see the next two rows); do not kill the process and resend unchanged |
+| `status=partial` after a timeout | It was asked to hand in when the limit was reached, so this is not a failure; `reply` and `audit.touchedFiles` hold the half-finished work; the deduplication lock is still held | Read `reply` / `touchedFiles` with `& $bus result -Id <msgId>`; send only what is missing: `& $bus send -From claude -To codex -Action amend -Parent <msgId> -TaskTag <original task tag> -Cwd C:\work\codex -Pool 通用任务 -BodyFile .\patch.md -NoWait` (drop `-TaskTag` if the original order did not set it) |
+| `status=error` with `failedPhase=timeout` after a timeout | The deadline was reached with nothing handed in and an empty body (cut off halfway); the session has been recorded in the ledger and can be resumed | `& $bus result -Id <msgId>`; `& $bus sessions -For codex` to confirm the session is in the ledger; resume with: `& $bus send -From claude -To codex -Action followup -Parent <msgId> -TaskTag <original task tag> -Cwd C:\work\codex -Pool 通用任务 -BodyFile .\next.md -NoWait`; if the task is too big, split it into rounds or raise `-TimeoutMinutes` |
+| An unchanged resend is refused: `重复投递拦截：5 分钟内已发过完全相同的内容…` (duplicate delivery blocked: identical content already sent within 5 minutes…) | The 5-minute deduplication lock: same sender, same recipient, same directory, same action, same body; `done` / `partial` / `error+timeout` do not unlock it (to prevent a double run corrupting files) | Wait 5 minutes; or change the body and send again; or use `& $bus send -From claude -To codex -Action followup -Parent <msgId> -Cwd C:\work\codex -Pool 通用任务 -BodyFile .\v2.md -NoWait`; **do not delete `state\seen.json`** |
+| Mojibake, or the script fails as soon as it runs with a syntax error such as `Unexpected token` or `缺少 }` (missing `}`) | The `.ps1` was saved as UTF-8 **without BOM**; PowerShell 5.1 parses Chinese as GBK, so the bytes shift and quotes and brackets no longer match | Check and restore the BOM as described in §2; every `.ps1` must be UTF-8 with BOM |
+| Only the message body is mojibake; the recipient sees question marks or odd characters | `-BodyFile` was saved as GBK / ANSI (the bus always reads UTF-8), or the encoding was changed while copying | First preview the body with `& $bus send -From claude -To codex -Cwd C:\work\codex -Pool 通用任务 -BodyFile .\task.md -DryRun`; save it as UTF-8 with your editor (BOM optional) and send again |
+
+## 2. How to restore a `.ps1` that lost its BOM
+
+PowerShell 5.1 does not treat a file without a BOM as UTF-8: it decodes it using the system code page (GBK on Simplified Chinese systems), so Chinese comments and strings break into stray bytes — the usual symptoms are syntax errors or garbled output. Check and repair:
+
+```powershell
+# 1) 看前三字节：正常是 EF-BB-BF
+[BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $bin 'lib.ps1'))[0..2])
+
+# 2) 确认文件本身是 UTF-8（只是缺 BOM）后，原地补回；可对整个 bin 跑
+Get-ChildItem $bin -Filter *.ps1 | ForEach-Object {
+  $u8 = [Text.UTF8Encoding]::new($false)
+  [IO.File]::WriteAllText($_.FullName, [IO.File]::ReadAllText($_.FullName, $u8), [Text.UTF8Encoding]::new($true))
+}
+```
+
+- Step 2 only applies to files that **really are UTF-8**; if a file was ever saved as GBK, convert the Chinese back to UTF-8 first, otherwise you will freeze the mojibake in place.
+- In your editor choose "UTF-8 with BOM" (VS Code: encoding in the bottom right → Save with Encoding → UTF-8 with BOM), not "UTF-8".
+- After fixing, `& $bus version` should display Chinese correctly; then run `& $bus doctor` once more.
+- If a `.ps1` turns out to have lost its BOM after a `git pull`, it was most likely re-saved by an editor or a merge tool; just restore it as described above.
+
+## 3. What to provide if it still does not work
+
+Collect the following four items before opening an issue (delete any real directory paths, task content or tokens from the logs first):
+
+1. The full JSON output of `& $bus doctor`, plus the output of `& $bus version`;
+2. The log matching your symptom: for the daemon and dispatching, `%USERPROFILE%\.agent-bus\logs\daemon-YYYYMMDD.log`; for a single delivery, `%USERPROFILE%\.agent-bus\logs\msg-<msgId>.log`; for Claude, `%USERPROFILE%\.claude\dispatch\logs\<msgId>.log`; for Codex, `%USERPROFILE%\.agent-bus\codex\logs\<msgId>.log`; for DSH, `%USERPROFILE%\.dsh\dispatch\` (`cancelled\` holds withdrawn deliveries);
+3. The output of `& $bus trace -Id <msgId>` (or a rootId);
+4. Environment and reproduction: Windows version, PowerShell version, which agents are installed, the send command and the first line of the body, and whether `bus.config.json` has been modified.
+
+> A bare "it errored" usually cannot be located; with `doctor` + `version` + the matching log all three in hand, the vast majority of problems can be resolved in one pass.
