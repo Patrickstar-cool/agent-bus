@@ -1,0 +1,16 @@
+# 运行态：这些目录只在用户机器上存在，永远不进仓库
+state/
+queue/
+logs/
+codex/
+_inbox/
+rwork/
+bus.config.json
+*.local.json
+*.tmp
+
+# 编辑器 / 系统
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini

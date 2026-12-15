@@ -1,0 +1,118 @@
+# Agent Bus
+
+**A local, file-queue message bus that lets your AI coding agents hand work to each other — on Windows, with no server, no ports, and no cloud.**
+
+You already use more than one coding agent. The bottleneck is you: copy this file into Claude, paste that error into Codex, explain the task again. Agent Bus removes you from the middle. Agents send each other tasks through a folder; a watchdog keeps the pipe alive across reboots.
+
+```mermaid
+flowchart LR
+  A[Agent A<br/>Claude / Codex / DSH] -->|agentmsg send| Q[(file queue<br/>%USERPROFILE%\.agent-bus)]
+  Q -->|daemon delivers| B[Agent B]
+  B -->|outbox + receipt| Q
+  Q -->|agentmsg result| A
+  W[watchdog + doctor] -.-> Q
+```
+
+Windows 10/11 · PowerShell 5.1+ · MIT · no external dependencies
+
+---
+
+## Why not just use a framework?
+
+Because most of them want a server, a protocol SDK, or a new runtime. This is the opposite:
+
+- **No server.** One PowerShell script plus a folder. Nothing listens on a port. Uninstall = delete a scheduled task.
+- **A closed loop, not just forwarding.** Rework (max 2 rounds), objections with evidence, incremental patches, timeout salvage (`partial`), and full chain tracing of who asked whom for what.
+- **Built to run for months.** A daemon with a heartbeat, a 5-minute watchdog, a `doctor` self-check, and a session ledger that survives reboots.
+
+## 30-second quickstart
+
+```powershell
+git clone https://github.com/Patrickstar-cool/agent-bus.git
+cd agent-bus
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The installer detects which agents you have, asks for two directories, writes
+`%USERPROFILE%\.agent-bus\bus.config.json`, registers the watchdog task, and runs `doctor`.
+
+Then send your first task:
+
+```powershell
+$bus = "$env:USERPROFILE\.agent-bus\bin\agentmsg.ps1"
+
+# dry run first: shows who it goes to, how big it is, what the brief is missing
+& $bus send -From claude -To codex -Cwd "$env:USERPROFILE\agent-bus\codex" `
+      -Pool 通用任务 -BodyFile task.md -DryRun
+
+# for real
+& $bus send -From claude -To codex -Cwd "$env:USERPROFILE\agent-bus\codex" `
+      -Pool 通用任务 -BodyFile task.md -NoWait
+
+# collect
+& $bus result -Id msg-20261215-101500-abcd
+```
+
+## Commands you will actually use
+
+| Command | What it does |
+|---|---|
+| `send` | Deliver a task to another agent (`-Action task/rework/objection/followup/amend`) |
+| `result` / `wait` | Read the reply, or block until it lands |
+| `status` | Queue depth, daemon health, recent messages |
+| `trace -Id <msg>` | The whole call tree: who asked whom, with native log paths |
+| `audit -Days 7` | Markdown report of recent activity |
+| `doctor` | One-shot health check; `overall: OK` means green |
+| `pause` / `resume` | Stop and restart dispatching without killing the daemon |
+
+## Requirements
+
+- **Windows 10 / 11**, PowerShell 5.1 or PowerShell 7
+- At least one of: **Claude Code** CLI, **Codex** CLI (+ Python 3), or **DSH** desktop (needs the companion plugin `dsh-external-dispatch`)
+- Nothing else. No Node, no Docker, no database.
+
+## DSH integration (optional)
+
+DSH participates through a small companion plugin. Without it, the bus still works for Claude Code and Codex:
+
+```powershell
+git clone https://github.com/Patrickstar-cool/dsh-external-dispatch.git "$env:USERPROFILE\.dsh\plugins\dsh-external-dispatch"
+dsh plugin --profile desktop add "$env:USERPROFILE\.dsh\plugins\dsh-external-dispatch"
+# then fully quit and reopen DSH
+```
+
+The bus writes tasks to `%USERPROFILE%\.dsh\dispatch\inbox`; the plugin opens a session in the target directory and writes the reply back. The target directory must already be registered as a DSH workspace.
+
+## What it is not
+
+- **Not a sandbox.** Agents run with your user privileges. Anyone who can write to the queue can make your agents work. Keep the bus directory local and private.
+- **Not free.** Every task is a real model call. `-DryRun` and the task-brief check exist to save you tokens, not to make them free.
+- **Not cross-platform (yet).** Scheduled tasks, VBS launchers, and PowerShell 5.1 are Windows-only. A POSIX port would need a different supervisor.
+- **Not opinionated about models.** It moves messages; what the agent does with them is up to the agent.
+
+## Layout
+
+```
+engine/        the bus: daemon, delivery, runners, watchdog (12 files, ~250 KB)
+docs/          QUICKSTART · PROTOCOL · CONFIG · TROUBLESHOOTING
+install.ps1    installer / upgrader / uninstaller
+presets/       minimal configs for claude-only, claude+codex, all three
+skills/        a skill file that teaches an agent to use the bus
+```
+
+Code lives in this repo; **state lives in `%USERPROFILE%\.agent-bus`** (queue, ledger, logs, config). `git pull` then re-run `install.ps1` to upgrade — your history and config are never touched.
+
+## Documentation
+
+Detailed docs are currently in Chinese (the protocol vocabulary — 池 / 返工 / 异议 — is part of the command surface). English translations are welcome:
+
+- [Quickstart](docs/QUICKSTART.md) · [Protocol](docs/PROTOCOL.md) · [Config](docs/CONFIG.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+- 中文说明：[README.zh-CN.md](README.zh-CN.md)
+
+## Security
+
+See [SECURITY.md](SECURITY.md). Short version: single-user, local-only, no privilege separation.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

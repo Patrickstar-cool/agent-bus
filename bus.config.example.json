@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "agents": ["claude", "codex"],
+  "pools": {
+    "work": {
+      "name": "工作任务",
+      "dir": ""
+    },
+    "general": {
+      "name": "通用任务",
+      "dirs": {
+        "dsh": "",
+        "claude": "",
+        "codex": ""
+      }
+    }
+  },
+  "hubDir": null,
+  "timeouts": {
+    "dsh": 30,
+    "claude": 90,
+    "codex": 90
+  }
+}
