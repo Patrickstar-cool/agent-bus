@@ -199,6 +199,100 @@ function Process-TranscriptAndAudit([string]$file, [datetime]$sinceTime) {
   }
 }
 
+# v2.6.0：运行中轻量读取 transcript 末尾，给总线 running 快照提供“最近活动时间 + 最后一条工具/进度摘要”。
+# 只读最后 256KB、只解析最近 200 条 JSON 行；任何异常都吞掉，绝不影响主流程。
+function Get-ClaudeLiveActivity {
+  param([string]$file)
+  $out = [ordered]@{ lastActivityAt = $null; lastSummary = $null; tailEvents = 0 }
+  if ([string]::IsNullOrWhiteSpace($file) -or (-not (Test-Path -LiteralPath $file -PathType Leaf))) { return $out }
+  $fs = $null
+  try {
+    $fi = Get-Item -LiteralPath $file
+    $out.lastActivityAt = $fi.LastWriteTime.ToString('o')
+    $fs = [System.IO.File]::Open($file, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+    $len = $fs.Length
+    $take = [int][math]::Min([long]262144, $len)
+    if ($take -le 0) { return $out }
+    [void]$fs.Seek(-$take, [System.IO.SeekOrigin]::End)
+    $buf = New-Object byte[] $take
+    $read = 0
+    while ($read -lt $take) {
+      $n = $fs.Read($buf, $read, $take - $read)
+      if ($n -le 0) { break }
+      $read += $n
+    }
+    $txt = [System.Text.Encoding]::UTF8.GetString($buf, 0, $read)
+    $lines = @($txt -split "`n")
+    if (($take -lt $len) -and ($lines.Count -gt 0)) { $lines = @($lines | Select-Object -Skip 1) }
+
+    $summary = $null
+    $count = 0
+    for ($i = $lines.Count - 1; $i -ge 0 -and $count -lt 200; $i--) {
+      $line = ([string]$lines[$i]).Trim()
+      if (-not $line.StartsWith('{')) { continue }
+      $count++
+      $obj = $null
+      try { $obj = $line | ConvertFrom-Json } catch { continue }
+      if (-not $obj -or -not $obj.message) { continue }
+      $content = $obj.message.content
+      if ($content -and ($content -isnot [string])) {
+        foreach ($part in @($content)) {
+          if (-not $part) { continue }
+          $pt = [string]$part.type
+          if ($pt -eq 'tool_use') {
+            $tn = [string]$part.name
+            $inp = $part.input
+            $excerpt = ''
+            if ($tn -in @('Bash', 'PowerShell')) {
+              $cmd = if ($inp -and $inp.command) { ([string]$inp.command) -replace '\s+', ' ' } else { '' }
+              $excerpt = '执行命令：' + $cmd
+            } elseif ($tn -in @('Write', 'Edit', 'MultiEdit', 'NotebookEdit')) {
+              $fp = ''
+              if ($inp) {
+                foreach ($k in @('file_path', 'path', 'notebook_path')) {
+                  $kp = $inp.PSObject.Properties[$k]
+                  if ($kp -and $kp.Value) { $fp = [string]$kp.Value; break }
+                }
+              }
+              $excerpt = '编辑文件：' + [System.IO.Path]::GetFileName($fp)
+            } elseif ($tn -eq 'Read') {
+              $fp = if ($inp -and $inp.file_path) { [string]$inp.file_path } else { '' }
+              $excerpt = '读取文件：' + [System.IO.Path]::GetFileName($fp)
+            } elseif ($tn -in @('Glob', 'Grep')) {
+              $q = ''
+              if ($inp) {
+                if ($inp.pattern) { $q = [string]$inp.pattern } elseif ($inp.path) { $q = [string]$inp.path }
+              }
+              $excerpt = '检索：' + $q
+            } elseif ($tn -in @('WebFetch', 'WebSearch')) {
+              $q = if ($inp -and $inp.query) { [string]$inp.query } elseif ($inp -and $inp.url) { [string]$inp.url } else { '' }
+              $excerpt = '联网检索：' + $q
+            } else {
+              $excerpt = '调用工具：' + $tn
+            }
+            if ($excerpt.Length -gt 110) { $excerpt = $excerpt.Substring(0, 110) + '…' }
+            $out.lastSummary = $excerpt
+            $out.tailEvents = $count
+            return $out
+          } elseif (($pt -eq 'text') -and $part.text) {
+            if (-not $summary) {
+              $t = ([string]$part.text) -replace '\s+', ' '
+              if ($t.Length -gt 80) { $t = $t.Substring(0, 80) + '…' }
+              $summary = '撰写：' + $t
+            }
+          }
+        }
+      }
+    }
+    if ($summary) { $out.lastSummary = $summary }
+    $out.tailEvents = $count
+  } catch {
+  } finally {
+    if ($fs) { try { $fs.Dispose() } catch { } }
+  }
+  return $out
+}
+
 $task = $null
 $promptFile = Join-Path $processing ".$Id.$PID.prompt.txt"
 $stdoutFile = Join-Path $processing ".$Id.$PID.stdout.txt"
@@ -305,25 +399,60 @@ else { $cliArgs += @('--session-id', [string]$task.sessionId) }
 
 $exitCode = $null
 $proc = $null
+$transcriptPath = $null
 try {
   Write-Log "launch: $claudeExe $($cliArgs -join ' ')"
   $proc = Start-Process -FilePath $claudeExe -ArgumentList $cliArgs `
     -WorkingDirectory ([string]$task.cwd) -NoNewWindow -PassThru `
     -RedirectStandardInput $promptFile -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
-  if (-not $proc.WaitForExit($TaskTimeoutMinutes * 60 * 1000)) {
-    # 兼容 PS 5.1 / PS 7 的整棵进程树强杀
-    try { & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null } catch { }
-    try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
-    Write-Log "killed process tree on timeout pid=$($proc.Id)"
-    $finishedAt = (Get-Date).ToString('o')
-    Write-Outbox ([ordered]@{
-      id = $Id; status = 'error'; phase = 'finished'; failedPhase = 'timeout'; sessionId = $task.sessionId
-      reply = $null; error = "任务超时（$TaskTimeoutMinutes 分钟），已终止进程树"; mode = $task.mode; source = $task.source
-      cwd = $task.cwd; startedAt = $startedAt; finishedAt = $finishedAt
-    })
-    Move-Item -LiteralPath $work -Destination (Join-Path $done "$Id.json") -Force
-    Remove-Item -LiteralPath $promptFile, $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue
-    exit 1
+  $deadlineDt = (Get-Date).AddMinutes($TaskTimeoutMinutes)
+  $lastBeat = [datetime]::MinValue
+  $lastActivity = $startedAt
+  $lastSummary = 'Claude 已启动，等待首个工具/答复事件…'
+  # v2.6.0：以 500ms 为片轮询子进程；每约 3 秒写一次 running 快照（sessionId / 原生 transcript / 最近活动 / 最后一条工具摘要）。
+  while (-not $proc.WaitForExit(500)) {
+    $now = Get-Date
+    if ($now -ge $deadlineDt) {
+      # 兼容 PS 5.1 / PS 7 的整棵进程树强杀
+      try { & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null } catch { }
+      try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+      Write-Log "killed process tree on timeout pid=$($proc.Id)"
+      $finishedAt = (Get-Date).ToString('o')
+      Write-Outbox ([ordered]@{
+        id = $Id; status = 'error'; phase = 'finished'; failedPhase = 'timeout'; sessionId = $task.sessionId
+        reply = $null; error = "任务超时（$TaskTimeoutMinutes 分钟），已终止进程树"; mode = $task.mode; source = $task.source
+        cwd = $task.cwd; startedAt = $startedAt; finishedAt = $finishedAt
+      })
+      Move-Item -LiteralPath $work -Destination (Join-Path $done "$Id.json") -Force
+      Remove-Item -LiteralPath $promptFile, $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue
+      exit 1
+    }
+    if ((($now - $lastBeat).TotalSeconds -ge 3)) {
+      $act = $null
+      try {
+        if (-not $transcriptPath) { $transcriptPath = Find-ClaudeTranscript ([string]$task.sessionId) }
+        if ($transcriptPath) { $act = Get-ClaudeLiveActivity -file $transcriptPath }
+      } catch { }
+      if ($act) {
+        if ($act.lastActivityAt) { $lastActivity = [string]$act.lastActivityAt }
+        if ($act.lastSummary) { $lastSummary = [string]$act.lastSummary }
+      }
+      $writeOk = $true
+      try {
+        Write-Outbox ([ordered]@{
+          id = $Id; status = 'running'; phase = 'working'; sessionId = [string]$task.sessionId
+          reply = $null; error = $null; mode = $task.mode; source = $task.source
+          cwd = $task.cwd; startedAt = $startedAt; finishedAt = $null
+          nativeLogPath = $transcriptPath; lastActivityAt = $lastActivity; lastSummary = $lastSummary
+          heartbeatAt = $now.ToString('o')
+          activity = [ordered]@{
+            phase = 'working'; lastActivityAt = $lastActivity; lastSummary = $lastSummary
+            eventsSeen = $(if ($act) { [int]$act.tailEvents } else { 0 })
+          }
+        })
+      } catch { $writeOk = $false }
+      if ($writeOk) { $lastBeat = $now }
+    }
   }
   $proc.WaitForExit()
   $exitCode = $proc.ExitCode

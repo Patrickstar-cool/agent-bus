@@ -26,7 +26,7 @@ description: 通过本机 AGENT-BUS 消息总线在多个编码 Agent（Claude C
 agentmsg.ps1 send -From <claude|codex|dsh> -To <...> `
   -Cwd "<目标目录>" -BodyFile "<UTF8正文文件>" -Pool "<池名>" `
   [-TaskTag "<任务标签>"] [-WriteScope "<允许改动的目录>"] [-ReadOnly] `
-  [-TimeoutMinutes <1..240>] [-NewSession] [-NoWait] [-DryRun]
+  [-TimeoutMinutes <1..240>] [-CheckpointMinutes <分钟|0>] [-NewSession] [-NoWait] [-DryRun]
 ```
 
 - `-Cwd` 必须落在该 Agent 的池目录里（见 `bus.config.json`），否则会被"串池拦截"。
@@ -55,11 +55,15 @@ agentmsg.ps1 send -From claude -To codex -Action amend -Parent <原 msgId> `
 
 ```powershell
 agentmsg.ps1 status                  # 队列深度、守护健康、最近消息
-agentmsg.ps1 result -Id <msgId>      # 回执 + 产物
+agentmsg.ps1 result -Id <msgId>      # 回执 + 产物 + 自动回执核验 receiptCheck
 agentmsg.ps1 wait   -Id <msgId> -TimeoutSeconds 300
+agentmsg.ps1 watch  -Id <msgId>      # 运行中实时快照：会话、阶段、最近活动、已落盘产物
 agentmsg.ps1 trace  -Id <msgId>      # 整棵调用树 + 各端原生日志
-agentmsg.ps1 sessions                # 会话账本（谁跟谁在哪个目录聊了几轮）
+agentmsg.ps1 sessions                # 会话账本（谁跟谁在哪个目录聊了几轮、下一单是否自动换新）
 ```
+
+- 运行中看进度：`result -Id <msgId> -Brief`（一行白话）或 `watch -Id <msgId>`；即使收件方一次 `progress` 都没报，也会显示执行器心跳、最近工具摘要和写域内新落盘文件。
+- 收口核验：v2.6.0 起总线按写域最终落盘文件自动生成 `state/receipts/<msgId>.json`，`result` 会给出 `receiptCheck`；加 `-VerifyFiles` 重算 SHA256 与记录数。不一致时以最终文件为准。
 
 终态：
 
@@ -88,5 +92,7 @@ agentmsg.ps1 sessions                # 会话账本（谁跟谁在哪个目录�
 
 ## 6. 会话卫生
 
-同一 Agent 连续做完 3 批任务，或上下文接近 65–70% 时，续派加 `-NewSession` 开新会话。
-换之前留三样：做到哪、下一步、踩过哪些坑。
+- **同一任务**复用同一会话；不同任务自动隔离，绝不共用会话（`-TaskTag` 是任务身份）。
+- **交接阈值 40%–50%**（批次数兜底 2 批）：同一任务同一会话最多连做 2 批；下一单派发时**总线自动开新会话**，并把上一轮答复节选（优先「交接三样」）写进新信封的「交接节选」，不需要手动 `-NewSession`（`bus.config.json` 的 `session.autoNewTurns` 可调，设 0 关闭）。`amend` 增量补丁不自动换新。
+- 信封会写明「会话批次：第 N 批」；最后一轮会要求答复开头写「交接三样：做到哪 / 下一步 / 踩过哪些坑」。被派单方自估已到阈值时，可在答复末尾单独一行写 `handoff: due`，总线下一单即换新会话。
+- 与人类负责人直接对话的那个 Agent，是否换会话由人类负责人决定。

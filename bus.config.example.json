@@ -20,5 +20,9 @@
     "dsh": 30,
     "claude": 90,
     "codex": 90
+  },
+  "session": {
+    "warnTurns": 2,
+    "autoNewTurns": 2
   }
 }

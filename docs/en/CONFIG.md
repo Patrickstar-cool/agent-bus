@@ -26,7 +26,8 @@ Without this file the engine uses built-in defaults — deleting it does not bre
     }
   },
   "hubDir": null,
-  "timeouts": { "dsh": 30, "claude": 90, "codex": 90 }
+  "timeouts": { "dsh": 30, "claude": 90, "codex": 90 },
+  "session": { "warnTurns": 2, "autoNewTurns": 2 }
 }
 ```
 
@@ -42,6 +43,8 @@ Without this file the engine uses built-in defaults — deleting it does not bre
 | `pools.general.dirs.<agent>` | string | `~\agent-bus\<agent>` | General-pool directory for that agent; `-Cwd` must land here |
 | `hubDir` | string/null | `null` | Optional: directory for the human console / archive. If left empty, `doctor` skips the dashboard checks |
 | `timeouts.<agent>` | int | dsh 30 / others 90 | Per-round time limit (minutes), 1–240; `-TimeoutMinutes` overrides it temporarily |
+| `session.warnTurns` | int | `2` | Number of batches after which a task's session is marked `health=warn` (batch fallback for the 40%–50% handover threshold); minimum 1 |
+| `session.autoNewTurns` | int | `2` | After this many consecutive batches in the same task's session, the next dispatch automatically opens a new session and carries the previous reply excerpt; `0` turns auto-switch off (falls back to reminding `-NewSession`) |
 
 > `【池】`, `｜` and `目标目录` in the first line of a body are literal keywords the engine matches — keep them in Chinese. Only the pool name and the path are yours.
 

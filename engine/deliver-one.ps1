@@ -25,6 +25,42 @@ $normCwd    = Normalize-BusPath ([string]$req.cwd)
 $taskScope  = Get-SessionTaskScope ([string]$req.taskTag) ([string]$req.root)
 $sessionKey = Get-SessionKey ([string]$req.from) ([string]$req.to) $normCwd $taskScope
 $scopeKey   = Get-TargetScopeKey ([string]$req.to) $normCwd
+
+# v2.7.0：自动会话交接（派发前判定，不依赖被派单方自我评估）
+#   - 同一任务同一会话连做满 SessionAutoNewTurn 批，或上一轮答复带 handoff: due → 本单总线自动开新会话
+#   - 新会话信封带上上一会话最后答复节选（优先「交接三样」）
+#   - 未到点复用时，信封写明本会话第几批；最后一轮明确要求对方写交接三样
+$prevSession = $null
+$autoHandoff = $false
+$handoffReason = $null
+$handoffExcerpt = $null
+$autoHandoffFrom = $null
+$sessionBatch = 1
+$handoffLastTurn = $false
+if ([string]$req.session -ne 'new') {
+  $prevSession = Get-ReusableSession $sessionKey
+  if ($prevSession) {
+    $hd = Get-SessionHandoffDecision $prevSession
+    # amend 是只做差分的局部补丁，换新会话会丢掉被修订的上下文：不自动换新
+    if ($hd.autoNew -and ([string]$req.action -ne 'amend')) {
+      $autoHandoff = $true
+      $handoffReason = [string]$hd.reason
+      $autoHandoffFrom = [string]$prevSession.sessionId
+      $handoffExcerpt = if ($prevSession.lastReplyExcerpt) { [string]$prevSession.lastReplyExcerpt } else { '' }
+      $sessionBatch = 1
+    } else {
+      $sessionBatch = [int]$hd.turnCount + 1
+      if (($script:SessionAutoNewTurn -ge 1) -and ($sessionBatch -ge $script:SessionAutoNewTurn)) { $handoffLastTurn = $true }
+    }
+  }
+}
+try { $req | Add-Member -Force -NotePropertyName sessionBatch -NotePropertyValue $sessionBatch } catch { }
+try { $req | Add-Member -Force -NotePropertyName handoffLastTurn -NotePropertyValue $handoffLastTurn } catch { }
+if ($autoHandoff) {
+  try { $req | Add-Member -Force -NotePropertyName autoHandoff -NotePropertyValue $true } catch { }
+  try { $req | Add-Member -Force -NotePropertyName handoffReason -NotePropertyValue $handoffReason } catch { }
+  try { $req | Add-Member -Force -NotePropertyName handoffExcerpt -NotePropertyValue $handoffExcerpt } catch { }
+}
 $logPath    = Join-BusIdPath 'logs' ('msg-' + $Id) '.log'
 $workerPath = Join-BusIdPath 'state\workers' $Id '.json'
 
@@ -34,6 +70,14 @@ $timeoutMinutes = Resolve-TaskTimeout -Req $req
 $timeoutSeconds = [int]$timeoutMinutes * 60
 $handInSeconds  = Get-HandInGraceSeconds $timeoutSeconds
 try { $req | Add-Member -Force -NotePropertyName timeoutMinutes -NotePropertyValue $timeoutMinutes } catch { }
+$checkpointMinutes = 0
+try {
+  if ($null -ne $req.checkpointMinutes -and -not [string]::IsNullOrWhiteSpace([string]$req.checkpointMinutes)) {
+    $checkpointMinutes = [int]$req.checkpointMinutes
+  }
+} catch { $checkpointMinutes = 0 }
+if (($checkpointMinutes -lt 1) -or (-not (Test-CheckpointWindowFits -CheckpointMinutes $checkpointMinutes -TimeoutMinutes $timeoutMinutes))) { $checkpointMinutes = 0 }
+$checkpointSeconds = $checkpointMinutes * 60
 
 function Write-MsgLog {
   param([string]$Message)
@@ -55,7 +99,7 @@ Write-JsonAtomic $workerPath ([ordered]@{
 })
 
 try {
-  Write-MsgLog ("deliver v$($script:BusVersion) start: {0} -> {1}  action={2}  cwd={3}  timeout={4}m  handIn={5}s" -f $req.from, $req.to, $(if ($req.action) { $req.action } else { 'task' }), $normCwd, $timeoutMinutes, $handInSeconds)
+  Write-MsgLog ("deliver v$($script:BusVersion) start: {0} -> {1}  action={2}  cwd={3}  timeout={4}m  handIn={5}s  checkpoint={6}m" -f $req.from, $req.to, $(if ($req.action) { $req.action } else { 'task' }), $normCwd, $timeoutMinutes, $handInSeconds, $checkpointMinutes)
 
   $prompt = (New-EnvelopeText -Req $req -SessionKey $sessionKey) + "`r`n`r`n" + [string]$req.body
   $busMeta = [ordered]@{
@@ -73,6 +117,212 @@ try {
     writeScope    = [string]$req.writeScope
     blind         = [bool]$req.blind
     autoDeclared  = [bool]$req.autoDeclared
+    timeoutMinutes = $timeoutMinutes
+    handInSeconds = $handInSeconds
+    checkpointMinutes = $checkpointMinutes
+    checkpointSeconds = $checkpointSeconds
+  }
+
+  # ---------------- v2.6.0：运行中实时可见 ----------------
+  # 执行器自己的 outbox 是“原始遥测”；总线 outbox 在运行期间持续镜像为 running 快照：
+  # sessionId / nativeLogPath / 最后活动时间 / 最后工具或进度摘要 / 最近落盘产物 / 阶段交卷状态。
+  $busOutboxPath = Join-BusIdPath 'queue\outbox' $Id '.json'
+  $startedDt = ConvertTo-BusDateTime $startedAt
+  $monitorRoots = @()
+  if ((-not [bool]$req.readOnly) -and (-not [string]::IsNullOrWhiteSpace([string]$req.writeScope))) {
+    try {
+      $wrLive = Resolve-WriteScope -ScopeRaw ([string]$req.writeScope) -BaseCwd $normCwd
+      if ($wrLive.ok) { $monitorRoots = @($wrLive.roots) }
+    } catch { }
+  }
+  $liveState = @{
+    lastWriteAt           = [datetime]::MinValue
+    lastScanAt            = [datetime]::MinValue
+    artifacts             = @()
+    artifactCount         = 0
+    firstArtifactAt       = $null
+    lastArtifactAt        = $null
+    artifactsAtCheckpoint = $null
+    checkpointMarked      = $false
+  }
+
+  function Update-BusLiveState {
+    param($Live)
+    $now = Get-Date
+    if ((($now - $liveState.lastWriteAt).TotalSeconds -lt 2)) { return }
+
+    # 每 5 秒扫一次写域内本轮落盘的文件（不依赖收件方自报）
+    if (($monitorRoots.Count -gt 0) -and ((($now - $liveState.lastScanAt).TotalSeconds -ge 5) -or ($liveState.lastScanAt -eq [datetime]::MinValue))) {
+      try {
+        $scan = Get-FilesModifiedBetween -Paths $monitorRoots -Since ($startedDt.AddSeconds(-3)) -Until $now -MaxEntries 5000
+        $items = @()
+        foreach ($f in @($scan.files)) {
+          try {
+            $fi = Get-Item -LiteralPath ([string]$f) -ErrorAction Stop
+            $items += [pscustomobject]@{ name = $fi.Name; path = $fi.FullName; sizeBytes = [long]$fi.Length; modifiedAt = $fi.LastWriteTime }
+          } catch { }
+        }
+        $sorted = @($items | Sort-Object -Property modifiedAt -Descending)
+        $liveState.artifactCount = $sorted.Count
+        $liveState.artifacts = @($sorted | Select-Object -First 8 | ForEach-Object {
+          [ordered]@{ name = $_.name; path = $_.path; sizeBytes = $_.sizeBytes; modifiedAt = $_.modifiedAt.ToString('o') }
+        })
+        if ($sorted.Count -gt 0) {
+          $liveState.lastArtifactAt = $sorted[0].modifiedAt.ToString('o')
+          $liveState.firstArtifactAt = $sorted[$sorted.Count - 1].modifiedAt.ToString('o')
+        } else {
+          $liveState.lastArtifactAt = $null
+          $liveState.firstArtifactAt = $null
+        }
+        $liveState.lastScanAt = $now
+      } catch { $liveState.lastScanAt = $now }
+    }
+
+    $entries = @(Get-ProgressEntries -Id $Id)
+    $latestProg = if ($entries.Count -gt 0) { $entries[$entries.Count - 1] } else { $null }
+    $stageEntry = $null
+    foreach ($pe in $entries) { if ([string]$pe.status -eq 'stage') { $stageEntry = $pe } }
+
+    $sid = $null; $native = $null; $liveSummary = $null; $liveLast = $null; $activity = $null; $hbAt = $null; $cpSent = $false; $cpErr = $null
+    if ($Live) {
+      if ($Live.sessionId) { $sid = [string]$Live.sessionId }
+      if ($Live.nativeLogPath) { $native = [string]$Live.nativeLogPath }
+      if ($Live.lastSummary) { $liveSummary = [string]$Live.lastSummary }
+      if ($Live.activity) {
+        $activity = $Live.activity
+        if ((-not $liveSummary) -and $Live.activity.lastSummary) { $liveSummary = [string]$Live.activity.lastSummary }
+        if ($Live.activity.checkpointSent) { $cpSent = $true }
+        if ((-not $cpErr) -and $Live.activity.checkpointError) { $cpErr = [string]$Live.activity.checkpointError }
+      }
+      if ($Live.lastActivityAt) { $liveLast = $Live.lastActivityAt } elseif ($activity -and $activity.lastActivityAt) { $liveLast = $activity.lastActivityAt }
+      if ($Live.heartbeatAt) { $hbAt = $Live.heartbeatAt } elseif ($Live.updatedAt) { $hbAt = $Live.updatedAt }
+      if ($Live.checkpointSent) { $cpSent = $true }
+      if ((-not $cpErr) -and $Live.checkpointError) { $cpErr = [string]$Live.checkpointError }
+    }
+
+    $busPhase = 'dispatching'
+    if ($Live -and ([string]$Live.status -eq 'running')) {
+      $lp = [string]$Live.phase
+      if ($lp -eq 'starting') { $busPhase = 'starting' } else { $busPhase = 'running' }
+    } elseif ($latestProg -or ($liveState.artifactCount -gt 0)) {
+      $busPhase = 'running'
+    }
+
+    $lastDt = $startedDt
+    $liveDt = $null; $progDt = $null; $artDt = $null
+    if ($liveLast) { try { $liveDt = ConvertTo-BusDateTime $liveLast; if ($liveDt -gt $lastDt) { $lastDt = $liveDt } } catch { } }
+    if ($latestProg -and $latestProg.ts) { try { $progDt = ConvertTo-BusDateTime $latestProg.ts; if ($progDt -gt $lastDt) { $lastDt = $progDt } } catch { } }
+    if ($liveState.lastArtifactAt) { try { $artDt = ConvertTo-BusDateTime $liveState.lastArtifactAt; if ($artDt -gt $lastDt) { $lastDt = $artDt } } catch { } }
+
+    $lastSummary = ''
+    if ($latestProg -and ($null -eq $liveDt -or $null -eq $progDt -or $progDt -ge $liveDt)) {
+      $pstatus = [string]$latestProg.status
+      $pcomment = [string]$latestProg.comment
+      $pLabel = switch ($pstatus) {
+        'working' { '进度·在干' }
+        'waiting' { '进度·等待' }
+        'blocked' { '进度·卡住' }
+        'stage'   { '阶段交付' }
+        'done'    { '进度·本轮完成' }
+        default   { '进度' }
+      }
+      $lastSummary = if ($pcomment) { '[' + $pLabel + '] ' + $pcomment } else { '[' + $pLabel + ']' }
+    } elseif ($liveSummary) {
+      $lastSummary = $liveSummary
+    } elseif ($liveState.artifactCount -gt 0) {
+      $newestName = if ($liveState.artifacts.Count -gt 0) { [string]$liveState.artifacts[0].name } else { '?' }
+      $lastSummary = ('写域内已落盘 ' + $liveState.artifactCount + ' 个文件（最近：' + $newestName + '）；执行器未上报工具摘要')
+    } elseif ($sid) {
+      $lastSummary = '执行器已接单，等待首个工具/进度事件…'
+    } else {
+      $lastSummary = '已派发，等待执行器接单…'
+    }
+
+    $cpEnabled = ($checkpointSeconds -gt 0)
+    $cpDueAtDt = if ($cpEnabled) { $startedDt.AddSeconds($checkpointSeconds) } else { $null }
+    $cpDue = [bool]($cpEnabled -and ($now -ge $cpDueAtDt))
+    $stageReported = $false; $stageReportedAt = $null; $stageComment = $null
+    if ($stageEntry) {
+      $stageReported = $true
+      if ($stageEntry.ts) { $stageReportedAt = [string]$stageEntry.ts }
+      if ($stageEntry.comment) { $stageComment = [string]$stageEntry.comment }
+    }
+    if ($cpDue -and (-not $liveState.checkpointMarked)) {
+      $liveState.checkpointMarked = $true
+      $liveState.artifactsAtCheckpoint = [int]$liveState.artifactCount
+    }
+    $cpNote = ''
+    if ($cpEnabled) {
+      if (-not $cpDue) {
+        $cpNote = ('阶段交卷点：约第 ' + $checkpointMinutes + ' 分钟（' + $cpDueAtDt.ToString('HH:mm:ss') + '）到点先交当前版本')
+      } elseif ($stageReported) {
+        $stageClock = [string]$stageReportedAt
+        try { $stageClock = (ConvertTo-BusDateTime $stageReportedAt).ToString('HH:mm:ss') } catch { }
+        $cpNote = ('阶段交付已上报（' + $stageClock + '）' + $(if ($stageComment) { '：' + $stageComment } else { '' }))
+      } elseif ($liveState.artifactCount -gt 0) {
+        $newestName = if ($liveState.artifacts.Count -gt 0) { [string]$liveState.artifacts[0].name } else { '?' }
+        $cpNote = ('阶段交卷点已到：写域内已有 ' + $liveState.artifactCount + ' 个文件落盘（最近：' + $newestName + '）；尚未见 stage 阶段回执')
+      } else {
+        $cpNote = '阶段交卷点已到：写域内暂未发现新落盘文件，也尚未见 stage 阶段回执'
+      }
+    }
+    $checkpointObj = [ordered]@{
+      enabled               = $cpEnabled
+      minutes               = $checkpointMinutes
+      seconds               = $checkpointSeconds
+      dueAt                 = $(if ($cpDueAtDt) { $cpDueAtDt.ToString('o') } else { $null })
+      due                   = $cpDue
+      steerSent             = [bool]$cpSent
+      steerError            = $cpErr
+      stageReported         = $stageReported
+      stageReportedAt       = $stageReportedAt
+      stageComment          = $stageComment
+      artifactCount         = [int]$liveState.artifactCount
+      artifactsAtCheckpoint = $liveState.artifactsAtCheckpoint
+      note                  = $cpNote
+    }
+
+    $running = [ordered]@{
+      id               = [string]$req.id
+      from             = [string]$req.from
+      to               = [string]$req.to
+      type             = [string]$req.type
+      action           = $(if ($req.action) { [string]$req.action } else { 'task' })
+      root             = [string]$req.root
+      parent           = [string]$req.parent
+      depth            = [int]$req.depth
+      maxDepth         = [int]$req.maxDepth
+      cwd              = $normCwd
+      taskTag          = [string]$req.taskTag
+      taskScope        = $taskScope
+      sessionKey       = $sessionKey
+      writeScope       = [string]$req.writeScope
+      readOnly         = [bool]$req.readOnly
+      timeoutMinutes   = $timeoutMinutes
+      handInSeconds    = $handInSeconds
+      checkpointMinutes = $checkpointMinutes
+      status           = 'running'
+      phase            = $busPhase
+      sessionId        = $sid
+      nativeLogPath    = $native
+      reply            = $null
+      error            = $null
+      startedAt        = $startedAt
+      updatedAt        = $now.ToString('o')
+      finishedAt       = $null
+      lastActivityAt   = $lastDt.ToString('o')
+      lastSummary      = $lastSummary
+      lastProgress     = $latestProg
+      heartbeatAt      = $hbAt
+      liveActivity     = $activity
+      recentArtifacts  = @($liveState.artifacts)
+      artifactCount    = [int]$liveState.artifactCount
+      firstArtifactAt  = $liveState.firstArtifactAt
+      lastArtifactAt   = $liveState.lastArtifactAt
+      checkpoint       = $checkpointObj
+    }
+    Write-JsonAtomic $busOutboxPath $running
+    $liveState.lastWriteAt = $now
   }
 
   function Wait-Outbox {
@@ -90,8 +340,11 @@ try {
         if ([string]$r.status -ne 'running') {
           return [ordered]@{ kind = 'done'; record = $r }
         }
+        try { Update-BusLiveState -Live $r } catch { }
       } elseif ($RequireFileSeconds -gt 0 -and (-not $seenFile) -and $elapsed -gt $RequireFileSeconds) {
         return [ordered]@{ kind = 'no_pickup'; record = $null }
+      } else {
+        try { Update-BusLiveState -Live $null } catch { }
       }
       Start-Sleep -Milliseconds 800
     }
@@ -274,6 +527,8 @@ try {
       source         = [string]$req.from
       timeoutMinutes = $timeoutMinutes
       handInSeconds  = $handInSeconds
+      checkpointMinutes = $checkpointMinutes
+      checkpointSeconds = $checkpointSeconds
       resumeThreadId = $(if ($SessionId) { $SessionId } else { '' })
       busMeta        = $busMeta
     }
@@ -342,13 +597,11 @@ try {
     return $false
   }
 
-  # ---------------- 执行（默认复用上次会话；仅明确启动前 resume 失效时用派生 ID 开新会话重试） ----------------
-  $prevSession = $null
-  if ([string]$req.session -ne 'new') { $prevSession = Get-ReusableSession $sessionKey }
-  $prevSid = $(if ($prevSession) { [string]$prevSession.sessionId } else { '' })
+  # ---------------- 执行（v2.7.0：是否复用/自动换新在派发前已判定；仅明确启动前 resume 失效时用派生 ID 开新会话重试） ----------------
+  $prevSid = if ($autoHandoff) { '' } elseif ($prevSession) { [string]$prevSession.sessionId } else { '' }
   $actualReused = (-not [string]::IsNullOrWhiteSpace($prevSid))
   $fallbackRetry = $false
-  Write-MsgLog ("session key={0} tryReuse={1} sid={2}" -f $sessionKey, $actualReused, $prevSid)
+  Write-MsgLog ("session key={0} tryReuse={1} sid={2} autoHandoff={3} batch={4}" -f $sessionKey, $actualReused, $prevSid, $autoHandoff, $sessionBatch)
 
   $res = $null
   try {
@@ -393,10 +646,12 @@ try {
   )
   if ($keepSession) {
     try {
-      $replyLen = if ($res.reply) { ([string]$res.reply).Length } else { 0 }
-      $sessionEntry = Set-ReusableSession -Key $sessionKey -SessionId ([string]$res.sessionId) -Cwd $normCwd -TaskId $Id -TaskScope $taskScope -ReplyChars $replyLen -Reused $actualReused
+      $replyStr = if ($res.reply) { [string]$res.reply } else { '' }
+      $replyLen = $replyStr.Length
+      $replyDue = Test-ReplyHandoffDue $replyStr
+      $sessionEntry = Set-ReusableSession -Key $sessionKey -SessionId ([string]$res.sessionId) -Cwd $normCwd -TaskId $Id -TaskScope $taskScope -ReplyChars $replyLen -Reused $actualReused -ReplyText $replyStr -HandoffDue $replyDue -HandoffFrom $(if ($autoHandoff) { $autoHandoffFrom } else { '' })
       if ($sessionEntry -and ([int]$sessionEntry.turnCount -ge $script:SessionWarnTurn)) {
-        $sessionWarn = "该任务会话（$taskScope）已连续执行 $($sessionEntry.turnCount) 批；按 65–70% 交接规矩，建议下次用 -NewSession 换新，换前先留三样（做到哪 / 下一步 / 踩过哪些坑）"
+        $sessionWarn = "该任务会话（$taskScope）已连续执行 $($sessionEntry.turnCount) 批（达到 40%–50% 交接阈值）：下一单总线会自动换新会话（无需 -NewSession）；请让答复开头带交接三样（做到哪 / 下一步 / 踩过哪些坑）"
       }
     } catch {
       Write-MsgLog ('session save failed: ' + $_.Exception.Message)
@@ -545,6 +800,77 @@ try {
   $auditOut['writeVerification'] = $writeVerification
   $warningText = if ($warnParts.Count -gt 0) { ($warnParts -join '；') } else { $null }
 
+  # ---------------- v2.6.0：收口自动回执 + 阶段交卷汇总 ----------------
+  # 只把“写域内本轮落盘的文件”列为产物（不把收件方随手写的临时脚本/越界文件当交付物）。
+  $artifactFiles = @()
+  if (-not $isReadOnly) {
+    $seenArt = New-Object System.Collections.Generic.HashSet[string]
+    foreach ($f in @($touchedFiles)) {
+      $s = [string]$f
+      if ([string]::IsNullOrWhiteSpace($s)) { continue }
+      $inScope = $false
+      if (-not [string]::IsNullOrWhiteSpace($writeScopeStr)) {
+        try { $inScope = Test-PathInScope -FilePath $s -ScopeRaw $writeScopeStr -BaseCwd $normCwd } catch { $inScope = $false }
+      } elseif ($s.StartsWith($normCwd.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $inScope = $true
+      }
+      if ($inScope -and $seenArt.Add($s.ToLowerInvariant())) { $artifactFiles += $s }
+    }
+  }
+  $errorText = if ([string]::IsNullOrWhiteSpace([string]$res.error)) { '' } else { [string]$res.error }
+  $autoReceipt = $null
+  $autoReceiptPath = $null
+  try {
+    $receiptQuality = if (([string]$res.status -eq 'done') -and (-not $writeViolation)) { 'pass' } else { 'warn' }
+    $autoReceipt = New-BusAutoReceipt -MsgId $Id -Files @($artifactFiles) -Status ([string]$res.status) -Cwd $normCwd -WriteScope $writeScopeStr -GeneratedAt $finishedAt -ErrorText $errorText -Warnings @($warnParts) -Quality $receiptQuality
+    $autoReceiptPath = Join-BusIdPath 'state\receipts' $Id '.json'
+    Write-JsonAtomic $autoReceiptPath $autoReceipt
+  } catch {
+    Write-MsgLog ('auto receipt build failed: ' + $_.Exception.Message)
+    $autoReceipt = $null
+    $autoReceiptPath = $null
+  }
+
+  $finalCheckpoint = $null
+  try {
+    $finEntries = @(Get-ProgressEntries -Id $Id)
+    $finStage = $null
+    foreach ($pe in $finEntries) { if ([string]$pe.status -eq 'stage') { $finStage = $pe } }
+    $finDueAtDt = if ($checkpointSeconds -gt 0) { $startedDt.AddSeconds($checkpointSeconds) } else { $null }
+    $finDt = ConvertTo-BusDateTime $finishedAt
+    $artFirst = $null; $artLast = $null
+    foreach ($af in @($artifactFiles)) {
+      try {
+        $at = (Get-Item -LiteralPath ([string]$af) -ErrorAction Stop).LastWriteTime
+        if ($null -eq $artFirst -or $at -lt $artFirst) { $artFirst = $at }
+        if ($null -eq $artLast -or $at -gt $artLast) { $artLast = $at }
+      } catch { }
+    }
+    $finStageAt = if ($finStage -and $finStage.ts) { [string]$finStage.ts } else { $null }
+    $finStageComment = if ($finStage -and $finStage.comment) { [string]$finStage.comment } else { $null }
+    $finNote = ''
+    if ($checkpointSeconds -gt 0) {
+      if ($finStage) { $finNote = '已收到阶段交付（stage）回执' }
+      elseif ($finDt -ge $finDueAtDt -and $artifactFiles.Count -gt 0) { $finNote = ('到过阶段交卷点，写域内有 ' + $artifactFiles.Count + ' 个文件落盘，但未收到显式 stage 回执') }
+      elseif ($finDt -ge $finDueAtDt) { $finNote = '到过阶段交卷点，未见新落盘文件，也未收到 stage 回执' }
+      else { $finNote = '本轮在阶段交卷点之前完成，无需阶段交付' }
+    }
+    $finalCheckpoint = [ordered]@{
+      enabled         = ($checkpointSeconds -gt 0)
+      minutes         = $checkpointMinutes
+      seconds         = $checkpointSeconds
+      dueAt           = $(if ($finDueAtDt) { $finDueAtDt.ToString('o') } else { $null })
+      due             = [bool]($checkpointSeconds -gt 0 -and ($finDt -ge $finDueAtDt))
+      stageReported   = [bool]($null -ne $finStage)
+      stageReportedAt = $finStageAt
+      stageComment    = $finStageComment
+      artifactCount   = @($artifactFiles).Count
+      firstArtifactAt = $(if ($artFirst) { $artFirst.ToString('o') } else { $null })
+      lastArtifactAt  = $(if ($artLast) { $artLast.ToString('o') } else { $null })
+      note            = $finNote
+    }
+  } catch { Write-MsgLog ('checkpoint summary failed: ' + $_.Exception.Message) }
+
   $out = [ordered]@{
     id                     = [string]$req.id
     from                   = [string]$req.from
@@ -572,6 +898,8 @@ try {
     callerSession          = [string]$req.callerSession
     timeoutMinutes         = $timeoutMinutes
     handInSeconds          = $handInSeconds
+    checkpointMinutes      = $checkpointMinutes
+    checkpoint             = $finalCheckpoint
     status                 = [string]$res.status
     phase                  = 'finished'
     failedPhase            = $(if ([string]$res.status -ne 'done') { [string]$res.failedPhase } else { $null })
@@ -580,12 +908,17 @@ try {
     fallbackRetry          = $fallbackRetry
     sessionKey             = $sessionKey
     sessionTurnCount       = $(if ($sessionEntry) { [int]$sessionEntry.turnCount } else { $null })
+    sessionBatch           = $sessionBatch
+    autoHandoff            = [bool]$autoHandoff
+    handoffReason          = $(if ($autoHandoff) { $handoffReason } else { $null })
     sessionHealthWarning   = $sessionWarn
     writeViolation         = $writeViolation
     violation              = $violationType
     writeVerification      = $writeVerification
     warning                = $warningText
     nativeLogPath          = $res.nativeLogPath
+    receiptPath            = $autoReceiptPath
+    receipt                = $(if ($autoReceipt) { [ordered]@{ autoGenerated = $true; artifactCount = [int]$autoReceipt.artifactCount; generatedAt = [string]$autoReceipt.generatedAt; outcome = [string]$autoReceipt.outcome; quality = [string]$autoReceipt.quality } } else { $null })
     audit                  = $auditOut
     reply                  = $res.reply
     error                  = $(if ([string]::IsNullOrWhiteSpace([string]$res.error)) { $null } else { [string]$res.error })
@@ -610,6 +943,7 @@ try {
     $rec | Add-Member -Force -NotePropertyName finishedAt -NotePropertyValue $finishedAt
     $rec | Add-Member -Force -NotePropertyName durationSeconds -NotePropertyValue $durationSec
     $rec | Add-Member -Force -NotePropertyName nativeLogPath -NotePropertyValue $res.nativeLogPath
+    $rec | Add-Member -Force -NotePropertyName receiptPath -NotePropertyValue $autoReceiptPath
     $rec | Add-Member -Force -NotePropertyName error -NotePropertyValue $out.error
     Save-MsgRecord $rec
   }
@@ -641,6 +975,9 @@ try {
     mergedFromCount        = @($out.mergedFrom).Count
     incompleteBrief        = [bool]$req.incompleteBrief
     timeoutMinutes         = $timeoutMinutes
+    checkpointMinutes      = $checkpointMinutes
+    artifactCount          = @($artifactFiles).Count
+    receiptPath            = $autoReceiptPath
     reusedSession          = $actualReused
     sessionTurnCount       = $out.sessionTurnCount
     durationSeconds        = $durationSec

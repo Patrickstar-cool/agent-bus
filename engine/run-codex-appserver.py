@@ -56,6 +56,15 @@ HAND_IN_TEXT = (
     "提醒：没有落盘的内容，超时后会全部丢失。"
 )
 
+# v2.6.0：中途阶段交卷（首版交付）。到点后用 turn/steer 插到正在跑的轮次里，
+# 先逼出一版“已确认成果 + 未决清单”，然后继续做；最终仍以最后一条答复为准。
+CHECKPOINT_TEXT = (
+    "【总线·阶段交卷】已到本轮阶段交卷点（约第 {elapsed} 分钟）。请先暂停扩展，做一次阶段交付后再继续：\n"
+    "1) 把已经确认的成果先写进目标交付文件（标明当前版本/覆盖范围，未完成部分写清未决项）；\n"
+    "2) 运行 agentmsg.ps1 progress -Id {msg_id} -Status stage -Comment \"阶段交付：<已落盘文件/当前结论；未决：…>\"；\n"
+    "3) 之后继续完成剩余工作；最终仍以你本轮最后一条答复为准（stage 不是最终完成）。"
+)
+
 
 class EventGapTimeout(TimeoutError):
     """一段等待窗口内没有新事件（不是整轮超时，别拿它的秒数当总耗时）。"""
@@ -221,12 +230,17 @@ class CodexAppServer:
         thread_id: str = "",
         grace_seconds: int = 0,
         hand_in_text: str = "",
+        checkpoint_seconds: int = 0,
+        checkpoint_text: str = "",
+        heartbeat_cb: Any = None,
+        heartbeat_interval: float = 2.0,
     ) -> tuple[dict[str, Any] | None, list[str], dict[str, Any], bool]:
         """等 turn 结束。
 
         返回 (完成事件或 None, 已见 assistant 正文, 审计块, 是否硬超时)。
         硬超时不再抛异常丢掉半成品：正文与 touchedFiles 一起带回，由调用方落盘成 partial。
         到点前 grace_seconds 秒投一条收尾指令（turn/steer），让它先交卷。
+        v2.6.0：阶段交卷点（checkpoint_seconds）到了也投 turn/steer；heartbeat_cb 定期上报活动摘要供总线 running 快照。
         """
         texts: list[str] = []
         touched_files: list[str] = []
@@ -235,6 +249,9 @@ class CodexAppServer:
         commands_count = 0
         usage: dict[str, Any] | None = None
         model_name: str | None = None
+        last_activity_at = now_iso()
+        last_summary = "执行器已接单，等待 Codex 首个事件…"
+        events_count = 0
 
         def record_file(p: Any) -> None:
             if not p or not isinstance(p, str):
@@ -244,6 +261,46 @@ class CodexAppServer:
             if key not in touched_seen:
                 touched_seen.add(key)
                 touched_files.append(cleaned)
+
+        def summarize_item(item: dict[str, Any], completed: bool = False) -> None:
+            nonlocal last_summary
+            itype = str(item.get("type") or "")
+            text = ""
+            if itype == "commandExecution":
+                cmd = str(item.get("command") or item.get("commandLine") or "").replace("\n", " ").strip()
+                if len(cmd) > 84:
+                    cmd = cmd[:84] + "…"
+                text = ("命令完成：" if completed else "执行命令：") + (cmd or "(未提供命令文本)")
+            elif itype in ("fileChange", "fileEdit", "patch", "applyPatch"):
+                names: list[str] = []
+                for ch in item.get("changes") or []:
+                    if isinstance(ch, dict):
+                        p = ch.get("path") or ch.get("filePath") or ch.get("newPath")
+                        if p:
+                            names.append(str(p).replace("\\", "/").rsplit("/", 1)[-1])
+                if not names and (item.get("path") or item.get("filePath")):
+                    names.append(str(item.get("path") or item.get("filePath")).replace("\\", "/").rsplit("/", 1)[-1])
+                text = ("已编辑：" if completed else "编辑文件：") + (", ".join(names[:3]) or "(文件变更)")
+            elif itype == "agentMessage":
+                if completed:
+                    text = f"已生成答复文本（{len(str(item.get('text') or ''))} 字）"
+                else:
+                    text = "正在撰写答复…"
+            elif itype == "userMessage":
+                text = "读取任务要求…"
+            elif itype == "mcpToolCall":
+                text = f"调用工具：{str(item.get('server') or '').strip()}/{str(item.get('tool') or item.get('name') or '').strip()}"
+                text = text.rstrip("/")
+            elif itype == "webSearch":
+                q = str(item.get("query") or "").replace("\n", " ").strip()
+                text = "联网搜索：" + (q[:70] + "…" if len(q) > 70 else q)
+            elif itype in ("reasoning", "plan"):
+                text = "规划/思考中…" if not completed else ("规划已完成" if itype == "plan" else "思考完成")
+            else:
+                text = ("工具完成：" if completed else "调用工具：") + str(item.get("name") or itype or "工具")
+            if len(text) > 120:
+                text = text[:120] + "…"
+            last_summary = text
 
         def inspect_item(item: dict[str, Any]) -> None:
             nonlocal commands_count
@@ -265,9 +322,12 @@ class CodexAppServer:
                 record_file(item.get("path") or item.get("filePath"))
 
         def process_event(obj: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
-            nonlocal usage, model_name
+            nonlocal usage, model_name, last_activity_at, last_summary, events_count
             method = obj.get("method")
             params = obj.get("params") or {}
+            if method:
+                events_count += 1
+                last_activity_at = now_iso()
             if method == "thread/started":
                 th = params.get("thread") or {}
                 if th.get("model"):
@@ -276,10 +336,18 @@ class CodexAppServer:
                 tu = params.get("tokenUsage") or params
                 if isinstance(tu, dict):
                     usage = tu
+            elif method == "item/started":
+                item = params.get("item") or {}
+                if isinstance(item, dict) and item:
+                    summarize_item(item, completed=False)
             elif method == "item/completed":
                 item = params.get("item") or {}
                 if isinstance(item, dict):
                     inspect_item(item)
+                    if str(item.get("type") or "") in ("commandExecution", "fileChange", "fileEdit", "patch", "applyPatch", "agentMessage", "mcpToolCall", "webSearch"):
+                        summarize_item(item, completed=True)
+            elif method == "item/agentMessage/delta":
+                last_summary = "正在撰写答复…"
             elif method == "turn/completed":
                 turn = params.get("turn") or {}
                 if str(turn.get("id")) != str(turn_id):
@@ -299,9 +367,18 @@ class CodexAppServer:
         soft_at: float | None = None
         if hand_in_text and grace_seconds and 0 < grace_seconds < timeout_seconds:
             soft_at = deadline - grace_seconds
+        checkpoint_at: float | None = None
+        if checkpoint_text and checkpoint_seconds and 0 < checkpoint_seconds < timeout_seconds:
+            checkpoint_at = started + checkpoint_seconds
+            if soft_at is not None and checkpoint_at >= soft_at:
+                checkpoint_at = None
         hand_in_sent = False
         hand_in_error: str | None = None
         hand_in_elapsed: float | None = None
+        checkpoint_sent = False
+        checkpoint_error: str | None = None
+        checkpoint_elapsed: float | None = None
+        last_heartbeat = 0.0
 
         def audit_snapshot() -> dict[str, Any]:
             return {
@@ -314,6 +391,14 @@ class CodexAppServer:
                 "handInAtSeconds": hand_in_elapsed,
                 "timeoutSeconds": timeout_seconds,
                 "graceSeconds": grace_seconds,
+                "checkpointSeconds": checkpoint_seconds,
+                "checkpointSent": checkpoint_sent,
+                "checkpointError": checkpoint_error,
+                "checkpointAtSeconds": checkpoint_elapsed,
+                "lastActivityAt": last_activity_at,
+                "lastSummary": last_summary,
+                "eventsCount": events_count,
+                "assistantMessages": len(texts),
             }
 
         def note(msg: str) -> None:
@@ -324,16 +409,58 @@ class CodexAppServer:
                 except Exception:
                     pass
 
+        def heartbeat(force: bool = False) -> None:
+            nonlocal last_heartbeat
+            if heartbeat_cb is None:
+                return
+            current = time.time()
+            if not force and (current - last_heartbeat) < heartbeat_interval:
+                return
+            last_heartbeat = current
+            try:
+                heartbeat_cb(audit_snapshot())
+            except Exception:
+                pass
+
+        def drain_buffered() -> tuple[bool, dict[str, Any] | None]:
+            pending_local = list(self.buffered)
+            self.buffered.clear()
+            for ev in pending_local:
+                is_done, final_local = process_event(ev)
+                if is_done and final_local is not None:
+                    return True, final_local
+            return False, None
+
         # 先消费 wait_response 期间缓存的事件
-        pending = list(self.buffered)
-        self.buffered.clear()
-        for ev in pending:
-            done, final_obj = process_event(ev)
-            if done and final_obj is not None:
-                return final_obj, texts, audit_snapshot(), False
+        done0, final0 = drain_buffered()
+        if done0 and final0 is not None:
+            return final0, texts, audit_snapshot(), False
+        heartbeat(force=True)
 
         while True:
             now = time.time()
+            if checkpoint_at is not None and (not checkpoint_sent) and now >= checkpoint_at:
+                checkpoint_sent = True
+                checkpoint_elapsed = round(now - started, 1)
+                try:
+                    elapsed_min = max(1, int(round(checkpoint_elapsed / 60.0)))
+                    self.request(
+                        "turn/steer",
+                        {
+                            "threadId": thread_id,
+                            "expectedTurnId": turn_id,
+                            "input": [{"type": "text", "text": checkpoint_text.replace("{elapsed}", str(elapsed_min))}],
+                        },
+                        timeout=20,
+                    )
+                    note(f"阶段交卷提醒已投出（第 {checkpoint_elapsed}s，约第 {elapsed_min} 分钟）")
+                except Exception as exc:
+                    checkpoint_error = str(exc)
+                    note(f"WARN 阶段交卷提醒投递失败（继续等硬截止）：{exc}")
+                done_cp, final_cp = drain_buffered()
+                if done_cp and final_cp is not None:
+                    return final_cp, texts, audit_snapshot(), False
+                heartbeat(force=True)
             if soft_at is not None and (not hand_in_sent) and now >= soft_at:
                 hand_in_sent = True
                 hand_in_elapsed = round(now - started, 1)
@@ -352,18 +479,28 @@ class CodexAppServer:
                 except Exception as exc:  # 老版本 app-server 不支持 steer 时不许把整轮带崩
                     hand_in_error = str(exc)
                     note(f"WARN 收尾指令投递失败（继续等硬截止）：{exc}")
+                done_hi, final_hi = drain_buffered()
+                if done_hi and final_hi is not None:
+                    return final_hi, texts, audit_snapshot(), False
+                heartbeat(force=True)
             if now >= deadline:
                 break
             slice_s = deadline - now
             if soft_at is not None and not hand_in_sent:
                 slice_s = min(slice_s, max(0.05, soft_at - now))
+            if checkpoint_at is not None and not checkpoint_sent:
+                slice_s = min(slice_s, max(0.05, checkpoint_at - now))
+            if heartbeat_cb is not None:
+                slice_s = min(slice_s, max(0.05, (last_heartbeat + heartbeat_interval) - now))
             try:
                 obj = self._take_event(slice_s)
             except EventGapTimeout:
+                heartbeat()
                 continue
             done, final_obj = process_event(obj)
             if done and final_obj is not None:
                 return final_obj, texts, audit_snapshot(), False
+            heartbeat()
 
         # 硬截止：再扫一遍残余事件，避免正好卡在边界上的 turn/completed 被漏掉
         while True:
@@ -496,6 +633,44 @@ def main() -> int:
     server: CodexAppServer | None = None
     failed_phase: str | None = None
     salvage_audit: dict[str, Any] | None = None
+
+    def write_running(activity: dict[str, Any] | None = None, phase: str = "working") -> None:
+        """v2.6.0：运行中快照（供 deliver-one 镜像进总线 outbox）。任何失败只记日志，不影响主流程。"""
+        act = activity or {}
+        payload = {
+            "id": task_id, "status": "running", "phase": phase,
+            "sessionId": session_id or None,
+            "reply": None, "error": None,
+            "source": str(task.get("source") or "unknown"),
+            "cwd": str(task.get("cwd") or ""),
+            "startedAt": started_at, "finishedAt": None,
+            "threadName": thread_name,
+            "nativeLogPath": rollout_clean,
+            "lastActivityAt": act.get("lastActivityAt") or now_iso(),
+            "lastSummary": act.get("lastSummary") or "执行器已接单，正在运行…",
+            "heartbeatAt": now_iso(),
+            "checkpointSent": bool(act.get("checkpointSent")),
+            "checkpointError": act.get("checkpointError"),
+            "checkpointAtSeconds": act.get("checkpointAtSeconds"),
+            "activity": {
+                "phase": phase,
+                "eventsCount": int(act.get("eventsCount") or 0),
+                "commandsCount": int(act.get("commandsCount") or 0),
+                "assistantMessages": int(act.get("assistantMessages") or 0),
+                "touchedFilesCount": len(act.get("touchedFiles") or []),
+                "model": act.get("model"),
+                "lastActivityAt": act.get("lastActivityAt"),
+                "lastSummary": act.get("lastSummary"),
+            },
+        }
+        try:
+            write_json_atomic(out_path, payload)
+        except Exception as exc:
+            try:
+                log(f"WARN running snapshot failed: {exc}")
+            except Exception:
+                pass
+
     try:
         task = json.loads(work.read_text(encoding=UTF8))
         raw_cwd = str(task.get("cwd") or "").strip()
@@ -524,6 +699,19 @@ def main() -> int:
             hand_in_seconds = max(60, min(600, int(round(timeout_total * 0.1))))
         if hand_in_seconds >= timeout_total:
             hand_in_seconds = 0
+        # 阶段交卷点（v2.6.0）：deliver-one 算好 checkpointSeconds / checkpointMinutes
+        try:
+            checkpoint_seconds = int(task.get("checkpointSeconds") or 0)
+        except Exception:
+            checkpoint_seconds = 0
+        if checkpoint_seconds <= 0:
+            try:
+                checkpoint_seconds = max(0, int(task.get("checkpointMinutes") or 0)) * 60
+            except Exception:
+                checkpoint_seconds = 0
+        if checkpoint_seconds <= 0 or checkpoint_seconds >= (timeout_total - hand_in_seconds):
+            checkpoint_seconds = 0
+        checkpoint_text = CHECKPOINT_TEXT.replace("{msg_id}", bus_msg_id)
         codex_exe = find_codex_exe()
         if not codex_exe:
             failed_phase = "binary_missing"
@@ -564,14 +752,11 @@ def main() -> int:
 
         thread_name = make_thread_name(source, prompt, task_tag)
         resume_id = str(task.get("resumeThreadId") or "").strip()
+        if resume_id and not session_id:
+            session_id = resume_id
         log(f"launch app-server v2.0.2: {codex_exe}")
-        log(f"cwd={cwd} source={source} timeout={timeout_min}m handIn={hand_in_seconds}s resume={resume_id or '-'} sandbox={sandbox_label} readOnly={read_only} writeScope={write_scope or '-'} writableRoots={valid_roots}")
-        write_json_atomic(out_path, {
-            "id": task_id, "status": "running", "phase": "starting",
-            "sessionId": resume_id or None, "reply": None, "error": None,
-            "source": source, "cwd": cwd, "startedAt": started_at, "finishedAt": None,
-            "threadName": thread_name, "resumed": bool(resume_id),
-        })
+        log(f"cwd={cwd} source={source} timeout={timeout_min}m handIn={hand_in_seconds}s checkpoint={checkpoint_seconds}s resume={resume_id or '-'} sandbox={sandbox_label} readOnly={read_only} writeScope={write_scope or '-'} writableRoots={valid_roots}")
+        write_running(phase="starting")
 
         extra_env = {
             "AGENT_BUS_AGENT": "codex",
@@ -630,13 +815,7 @@ def main() -> int:
             "createdAt": started_at, "rolloutPath": rollout_clean,
         })
         log(f"visible thread: {session_id} name={thread_name!r} source={actual_source}")
-        write_json_atomic(out_path, {
-            "id": task_id, "status": "running", "phase": "waiting",
-            "sessionId": session_id, "reply": None, "error": None,
-            "source": source, "cwd": cwd, "startedAt": started_at, "finishedAt": None,
-            "threadName": thread_name, "nativeLogPath": rollout_clean,
-            "historyHint": "在 Codex 历史中搜索 [AgentBus] 或线程名",
-        })
+        write_running(phase="waiting")
 
         turn = server.request("turn/start", {
             "threadId": session_id,
@@ -648,6 +827,7 @@ def main() -> int:
             failed_phase = "turn_start"
             raise RuntimeError("turn/start 未返回 turn id")
         log(f"turn started: {turn_id}")
+        write_running(phase="working")
 
         completed, texts, turn_audit, timed_out = server.wait_turn(
             turn_id,
@@ -655,6 +835,10 @@ def main() -> int:
             thread_id=session_id or "",
             grace_seconds=hand_in_seconds,
             hand_in_text=HAND_IN_TEXT,
+            checkpoint_seconds=checkpoint_seconds,
+            checkpoint_text=checkpoint_text,
+            heartbeat_cb=lambda snap: write_running(activity=snap, phase="working"),
+            heartbeat_interval=2.0,
         )
         reply = next((t.strip() for t in reversed(texts) if t and t.strip()), "")
         finished_at = now_iso()
@@ -675,6 +859,11 @@ def main() -> int:
             "handInAtSeconds": turn_audit.get("handInAtSeconds"),
             "timeoutSeconds": turn_audit.get("timeoutSeconds"),
             "graceSeconds": turn_audit.get("graceSeconds"),
+            "checkpointSeconds": checkpoint_seconds,
+            "checkpointSent": bool(turn_audit.get("checkpointSent")),
+            "checkpointError": turn_audit.get("checkpointError"),
+            "checkpointAtSeconds": turn_audit.get("checkpointAtSeconds"),
+            "lastActivityAt": turn_audit.get("lastActivityAt"),
             "timedOut": bool(timed_out),
         }
         salvage_audit = audit_block

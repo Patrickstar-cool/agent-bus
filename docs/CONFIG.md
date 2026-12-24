@@ -26,7 +26,8 @@
     }
   },
   "hubDir": null,
-  "timeouts": { "dsh": 30, "claude": 90, "codex": 90 }
+  "timeouts": { "dsh": 30, "claude": 90, "codex": 90 },
+  "session": { "warnTurns": 2, "autoNewTurns": 2 }
 }
 ```
 
@@ -42,6 +43,8 @@
 | `pools.general.dirs.<agent>` | string | `~\agent-bus\<agent>` | 该 Agent 的通用池目录，`-Cwd` 必须落在这里 |
 | `hubDir` | string/null | `null` | 可选：人类控制台/档案目录。留空则 `doctor` 跳过看板相关检查 |
 | `timeouts.<agent>` | int | dsh 30 / 其他 90 | 单轮时限（分钟），1–240；`-TimeoutMinutes` 可临时覆盖 |
+| `session.warnTurns` | int | `2` | 同一任务同一会话跑满几批标 `health=warn`（交接阈值 40%–50% 的批次数兜底），最小 1 |
+| `session.autoNewTurns` | int | `2` | 同一任务同一会话连做满几批后，下一单总线自动换新会话并带入上一轮答复节选；`0` 关闭自动换新（退回只提醒 `-NewSession`） |
 
 ## 3. 两个池是什么
 

@@ -24,7 +24,7 @@
 
 param(
   [Parameter(Position = 0)]
-  [ValidateSet('send', 'wait', 'result', 'progress', 'inbox', 'status', 'trace', 'audit', 'doctor', 'version', 'pause', 'resume', 'whoami', 'help', 'sessions', 'lead')]
+  [ValidateSet('send', 'wait', 'result', 'progress', 'inbox', 'status', 'watch', 'trace', 'audit', 'doctor', 'version', 'pause', 'resume', 'whoami', 'help', 'sessions', 'lead')]
   [string]$Command = 'status',
 
   [string]$From,
@@ -40,6 +40,7 @@ param(
   [string]$TaskTag,
   [string]$WriteScope,
   [int]$TimeoutMinutes = 0,
+  [int]$CheckpointMinutes = -1,
   [string]$Pool,
   [string]$Target,
   [string[]]$InputFiles = @(),
@@ -57,7 +58,7 @@ param(
   [int]$Limit = 10,
   [int]$Days = 7,
   [string]$OutDir,
-  [ValidateSet('working', 'waiting', 'blocked', 'done')]
+  [ValidateSet('working', 'waiting', 'blocked', 'stage', 'done')]
   [string]$Status,
   [ValidateSet('approval', 'answer', 'decision', 'tool', 'external', 'split', 'other')]
   [string]$Reason,
@@ -68,7 +69,10 @@ param(
   [switch]$IncludeLegacy,
   [switch]$ReadOnly,
   [switch]$Blind,
-  [switch]$DryRun
+  [switch]$DryRun,
+  [switch]$Brief,
+  [switch]$VerifyFiles,
+  [int]$IntervalSeconds = 5
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,12 +82,111 @@ function Write-Result($Obj) {
   $Obj | ConvertTo-Json -Depth 12
 }
 
+function Format-BusClock {
+  param($Ts)
+  if ($null -eq $Ts -or [string]::IsNullOrWhiteSpace([string]$Ts)) { return '-' }
+  try { return ((ConvertTo-BusDateTime $Ts).ToString('HH:mm:ss')) } catch { return [string]$Ts }
+}
+
+function Get-AgeText {
+  param($Ts)
+  if ($null -eq $Ts -or [string]::IsNullOrWhiteSpace([string]$Ts)) { return '未知' }
+  try {
+    $sec = ((Get-Date) - (ConvertTo-BusDateTime $Ts)).TotalSeconds
+    if ($sec -lt 0) { $sec = 0 }
+    if ($sec -lt 90) { return ([string][int][math]::Round($sec) + ' 秒前') }
+    if ($sec -lt 5400) { return ([string][int][math]::Round($sec / 60) + ' 分钟前') }
+    return ([string][math]::Round($sec / 3600, 1) + ' 小时前')
+  } catch { return [string]$Ts }
+}
+
+function Get-EnrichedOutboxResult {
+  param([string]$MsgId, [switch]$Deep)
+  $r = Read-JsonFile (Join-BusIdPath 'queue\outbox' $MsgId '.json')
+  if (-not $r) { return $null }
+  $r | Add-Member -Force -NotePropertyName msgId -NotePropertyValue $MsgId
+  $st = [string]$r.status
+  if ($st -notin @('running', 'queued')) {
+    try {
+      $rc = Get-BusReceiptCheck -OutMsg $r -MsgId $MsgId -Deep:$Deep
+      $r | Add-Member -Force -NotePropertyName receiptCheck -NotePropertyValue $rc
+    } catch {
+      $r | Add-Member -Force -NotePropertyName receiptCheck -NotePropertyValue ([ordered]@{
+        ok = $false; verdict = 'check_error'; deep = [bool]$Deep; checkedAt = (Get-Date).ToString('o')
+        message = ('回执核验本身出错：' + $_.Exception.Message); problems = @($_.Exception.Message)
+      })
+    }
+  }
+  return $r
+}
+
+function Format-OutboxBrief {
+  param($R)
+  if (-not $R) { return '（还没有结果文件）' }
+  $st = [string]$R.status
+  $id = [string]$R.id
+  if ([string]::IsNullOrWhiteSpace($id)) { $id = [string]$R.msgId }
+  if ($st -eq 'running') {
+    $sid = '未分配'
+    if ($R.sessionId) {
+      $s = [string]$R.sessionId
+      $sid = if ($s.Length -gt 8) { $s.Substring(0, 8) + '…' } else { $s }
+    }
+    $phase = if ($R.phase) { [string]$R.phase } else { 'dispatching' }
+    $lastTs = if ($R.lastActivityAt) { $R.lastActivityAt } else { $R.startedAt }
+    $lastSummary = if ($R.lastSummary) { [string]$R.lastSummary } else { '等待执行器上报进度…' }
+    $line = ('[运行中] {0} ｜ 阶段 {1} ｜ 会话 {2} ｜ 最近活动 {3}（{4}）｜ {5}' -f $id, $phase, $sid, (Format-BusClock $lastTs), (Get-AgeText $lastTs), $lastSummary)
+    $arts = @()
+    if ($R.recentArtifacts) { $arts = @($R.recentArtifacts) }
+    if ($arts.Count -gt 0) {
+      $newest = [string]$arts[0].name
+      $line += (' ｜ 已见落盘 ' + $arts.Count + ' 个（最近 ' + $newest + '，' + (Format-BusClock $R.lastArtifactAt) + '）')
+    }
+    if ($R.checkpoint -and $R.checkpoint.due) {
+      $note = if ($R.checkpoint.note) { [string]$R.checkpoint.note } else { '已到阶段交卷点' }
+      $line += (' ｜ ' + $note)
+    }
+    return $line
+  }
+  $label = switch ($st) {
+    'done'    { '完成' }
+    'partial' { '部分交付' }
+    'error'   { '失败' }
+    'merged'  { '已合并' }
+    'queued'  { '排队中' }
+    default   { $st }
+  }
+  $dur = ''
+  if ($null -ne $R.durationSeconds) {
+    try { $dur = ' ｜ 耗时 ' + [math]::Round([double]$R.durationSeconds, 1) + ' 秒' } catch { }
+  }
+  $line = ('[{0}] {1} ｜ {2}→{3}{4}' -f $label, $id, [string]$R.from, [string]$R.to, $dur)
+  $rc = $R.receiptCheck
+  if ($rc) {
+    if ([string]$rc.verdict -eq 'mismatch') {
+      $line += (' ｜ ⚠ 回执与产物不一致，请以最终文件为准：' + (@($rc.problems) -join '；'))
+    } elseif ([string]$rc.verdict -eq 'ok') {
+      $line += (' ｜ ' + [string]$rc.message)
+    } elseif ([string]$rc.verdict -eq 'no_receipt') {
+      $line += ' ｜ 无自动回执（旧消息）'
+    } else {
+      $line += (' ｜ 回执核验：' + [string]$rc.message)
+    }
+  }
+  if ($R.error) {
+    $e = [string]$R.error
+    if ($e.Length -gt 120) { $e = $e.Substring(0, 120) + '…' }
+    $line += (' ｜ 错误：' + $e)
+  }
+  return $line
+}
+
 function Show-Help {
   @'
 AGENT-BUS v2 用法
   send    -From <dsh|claude|codex> -To <...> -Cwd "<目标目录>" (-Body "文本" | -BodyFile <UTF8文件>)
           [-Action task|rework|objection|followup|amend] [-Parent <msgId>] [-TaskTag "<标签>"]
-          [-WriteScope "<允许写目录>"] [-ReadOnly] [-TimeoutMinutes 90] [-WaitSeconds 90] [-NoWait] [-NewSession] [-NewRoot]
+          [-WriteScope "<允许写目录>"] [-ReadOnly] [-TimeoutMinutes 90] [-CheckpointMinutes <分钟|0>] [-WaitSeconds 90] [-NoWait] [-NewSession] [-NewRoot]
           [-DryRun]  只预演不派单：报给谁、多少字、复用哪个会话、预计几轮、任务书缺哪几项
           amend = 只投递“新增要求的差分”，收件方只做局部修订，不重读原文（最省 token 的追问方式）
           [-Pool "<池名>"] [-Target "<目录>"]  自动在正文最前面写【池】声明，避免标题占首行被拒
@@ -91,20 +194,26 @@ AGENT-BUS v2 用法
           TaskTag = 任务身份：同一任务跨天复用时写同一个标签；不写则用消息链 root 区分任务
           TimeoutMinutes = 本轮执行时限（分钟，1..240）；不写按收件方默认 codex/claude 90、dsh 30。
                            到时限前留出收尾窗口（10%，最少 60 秒），总线会要求执行方立即交卷；超时记 partial 并回传 touchedFiles
+          CheckpointMinutes = 阶段交卷点（开工后第 N 分钟先落一版已确认成果，再继续；0=关闭；不写=自动：时限>=10 分钟时取时限 1/4，夹 5..30 分钟）
+                             Codex 会收到中途 turn/steer 提醒；Claude/DSH 预先写进信封，阶段进度靠 progress -Status stage；总线自动汇总写域内新落盘产物
   lead    -TaskTag "<标签>" -Agent <dsh|claude|codex> -LeadReason "<谁/何时/为什么换主导>" [-DecisionRef "<决策记录>"] [-By <agent>]
           登记/更换任务主导；send 时非主导发 task 会在返回里带 leadMismatchWarning（只警告不拦）
   sessions [-For <agent>] [-TaskTag "<标签>"] [-IncludeLegacy]
           查看任务级会话账本（每个任务挂的 sessionId、已跑批次、是否该交接）
   wait    -Id <msgId> [-Seconds 180]
-  result  -Id <msgId>
-  progress -Id <msgId> -Status working|waiting|blocked|done
+  result  -Id <msgId> [-VerifyFiles] [-Brief]
+          默认返回终态 outbox，运行中附带 sessionId / lastActivityAt / lastSummary / recentArtifacts / checkpoint；
+          终态附带 receiptCheck（自动 receipt.json 对照磁盘）；-VerifyFiles 重新实算 SHA256 与记录数；-Brief 输出一行白话摘要
+  watch   -Id <msgId> [-Seconds 180] [-IntervalSeconds 5] [-VerifyFiles] [-Brief]
+          持续盯一条消息直到终态；状态变化即打印一行（-Brief 人读；不加则每行一条 JSON）
+  progress -Id <msgId> -Status working|waiting|blocked|stage|done
            [-Reason approval|answer|decision|tool|external|split|other] [-Comment "一句话"]
-           接单 Agent 自报进度；看板显示最新一条与时间线（60 秒 1 条、单任务 50 条）
+           接单 Agent 自报进度；stage=阶段交付（≠最终完成），done=本轮最终交付；看板显示最新一条与时间线（60 秒 1 条、单任务 50 条）
   trace   -Id <msgId或rootId>     查看整条调用链、返工轮次、原生日志路径与改动文件
   audit   [-Days 7] [-OutDir "<目录>"]  生成多 Agent 协作审计摘要（指定 OutDir 输出 Markdown 报告）
   doctor                         全链路体检（守护/自启/三端通道/会话健康/日志占用）
   version                        输出总线单一事实源版本号（取自 lib.ps1）
-  status                         快速看守护心跳、队列积压与最近 5 条
+  status  [-Brief]               快速看守护心跳、队列积压与最近 5 条（-Brief 人读摘要）
   inbox   [-For <agent>] [-Limit 10]   查看发给某 Agent 的最近已完成回包
   pause | resume | whoami
 '@
@@ -160,6 +269,19 @@ function Get-SendDryRunPreview {
   $scope = Get-SessionTaskScope ([string]$Req.taskTag) ([string]$Req.root)
   $sKey = Get-SessionKey ([string]$Req.from) ([string]$Req.to) $cwd $scope
   $prev = if ([string]$Req.session -ne 'new') { Get-ReusableSession $sKey } else { $null }
+  $handoffDec = if ($prev) { Get-SessionHandoffDecision $prev } else { $null }
+  $previewAutoNew = [bool]($handoffDec -and $handoffDec.autoNew -and ([string]$Req.action -ne 'amend'))
+  $previewWillReuse = [bool]($prev -and (-not $previewAutoNew))
+  $previewBatch = if ($previewWillReuse) { [int]$handoffDec.turnCount + 1 } else { 1 }
+  $previewLastTurn = ($previewWillReuse -and ($script:SessionAutoNewTurn -ge 1) -and ($previewBatch -ge $script:SessionAutoNewTurn))
+  try { $Req | Add-Member -Force -NotePropertyName sessionBatch -NotePropertyValue $previewBatch } catch { }
+  if ($previewAutoNew) {
+    try { $Req | Add-Member -Force -NotePropertyName autoHandoff -NotePropertyValue $true } catch { }
+    try { $Req | Add-Member -Force -NotePropertyName handoffReason -NotePropertyValue ([string]$handoffDec.reason) } catch { }
+    try { $Req | Add-Member -Force -NotePropertyName handoffExcerpt -NotePropertyValue $(if ($prev.lastReplyExcerpt) { [string]$prev.lastReplyExcerpt } else { '' }) } catch { }
+  } elseif ($previewLastTurn) {
+    try { $Req | Add-Member -Force -NotePropertyName handoffLastTurn -NotePropertyValue $true } catch { }
+  }
   $queued = Get-QueuedSessionCount $sKey
   $envelope = New-EnvelopeText -Req $Req -SessionKey $sKey
   $bodyChars = ([string]$Req.body).Length
@@ -189,15 +311,19 @@ function Get-SendDryRunPreview {
     taskTag            = [string]$Req.taskTag
     sessionKey         = $sKey
     sessionMode        = [string]$Req.session
-    willReuseSession   = [bool]$prev
-    reuseSessionId     = $(if ($prev) { [string]$prev.sessionId } else { $null })
-    reuseTurnCount     = $(if ($prev) { [int]$prev.turnCount } else { $null })
+    willReuseSession   = $previewWillReuse
+    reuseSessionId     = $(if ($previewWillReuse) { [string]$prev.sessionId } else { $null })
+    reuseTurnCount     = $(if ($previewWillReuse) { [int]$prev.turnCount } else { $null })
+    autoHandoffOnDeliver = $previewAutoNew
+    handoffReason      = $(if ($previewAutoNew) { [string]$handoffDec.reason } else { $null })
+    nextSessionBatch   = $previewBatch
     queuedSameSession  = $queued
     estimatedTurns     = (1 + $queued)
     bodyChars          = $bodyChars
     envelopeChars      = $envelope.Length
     totalChars         = ($bodyChars + $envelope.Length)
     timeoutMinutes     = (Resolve-TaskTimeout -Req $Req)
+    checkpointMinutes  = $(if ($Req.checkpointMinutes) { [int]$Req.checkpointMinutes } else { 0 })
     readOnly           = [bool]$Req.readOnly
     writeScope         = [string]$Req.writeScope
     mergeableInQueue   = @($mergeCandidates)
@@ -208,6 +334,9 @@ function Get-SendDryRunPreview {
   if ($GuardError) { $hints += '按现状发会被拒单（见 guardError），先改再发。' }
   if ($queued -gt 0) { $hints += ("目标会话现有 $queued 条在队/在跑，本条发出去会排在后面（预计第 " + (1 + $queued) + " 轮）。") }
   if ($mergeCandidates.Count -gt 0) { $hints += ("队里已有同链补丁 " + $mergeCandidates.Count + " 条，本条会与它们合并成一轮。") }
+  if ($Req.checkpointMinutes -and ([int]$Req.checkpointMinutes -ge 1)) { $hints += ("阶段交卷：开工后约第 " + [int]$Req.checkpointMinutes + " 分钟先交一版（progress -Status stage），Codex 会收到中途提醒；再继续做到最终完成。") }
+  if ($previewAutoNew) { $hints += ("会话交接：已到 40%–50% 阈值（" + [string]$handoffDec.reason + "），本条交付时总线会自动换新会话并带入上一会话答复节选，无需 -NewSession。") }
+  elseif ($previewLastTurn) { $hints += "会话交接：本条是本会话最后一轮，信封会要求对方写清「交接三样」；下一单总线自动换新会话。" }
   if ($Brief -and $Brief.incomplete) { $hints += [string]$Brief.hint }
   if ($hints.Count -gt 0) { $preview.hint = ($hints -join ' ') }
   return $preview
@@ -369,6 +498,27 @@ function Invoke-Send {
     status                 = 'pending'
   }
 
+  # ---- 阶段交卷点（v2.6.0）：-CheckpointMinutes 不写=自动（仅首发/返工，时限>=10 分钟取 1/4，夹 5..30）；0=关闭 ----
+  if ($CheckpointMinutes -lt -1 -or $CheckpointMinutes -gt $script:MaxTimeoutMinutes) {
+    throw "CheckpointMinutes 非法（$CheckpointMinutes）：允许 0（关闭）或 1..$($script:MaxTimeoutMinutes)；不写=自动"
+  }
+  $effTimeout = Resolve-TaskTimeout -Req $req
+  $cpResolved = 0
+  if ($CheckpointMinutes -eq -1) {
+    if (@('task', 'rework') -contains $Action) {
+      $cpResolved = Get-AutoCheckpointMinutes $effTimeout
+      if ($cpResolved -gt 0 -and (-not (Test-CheckpointWindowFits -CheckpointMinutes $cpResolved -TimeoutMinutes $effTimeout))) { $cpResolved = 0 }
+    }
+  } elseif ($CheckpointMinutes -gt 0) {
+    if (-not (Test-CheckpointWindowFits -CheckpointMinutes $CheckpointMinutes -TimeoutMinutes $effTimeout)) {
+      $graceSec = Get-HandInGraceSeconds ($effTimeout * 60)
+      $latestMin = [math]::Floor(($effTimeout * 60 - $graceSec - 1) / 60)
+      throw "CheckpointMinutes 太晚（第 $CheckpointMinutes 分钟）：本轮 $effTimeout 分钟时限的收尾窗口约在第 $(($effTimeout*60-$graceSec)/60) 分钟开始，阶段交卷点必须早于它（最晚约第 $latestMin 分钟）"
+    }
+    $cpResolved = $CheckpointMinutes
+  }
+  $req['checkpointMinutes'] = $cpResolved
+
   # ---- 任务书完整性（v2.4.0）：只记录、不拦单 ----
   $brief = Get-BriefAssessment -Req $req -WriteScope $WriteScope -ReadOnly -TimeoutMinutes $TimeoutMinutes
   $req['brief'] = $brief
@@ -393,8 +543,15 @@ function Invoke-Send {
   $sKey = Get-SessionKey $fromAgent $To $normCwd $taskScope
   $prevSess = if (-not $NewSession) { Get-ReusableSession $sKey } else { $null }
   $preWarn = $null
-  if ($prevSess -and $prevSess.turnCount -and ([int]$prevSess.turnCount -ge $script:SessionWarnTurn)) {
-    $preWarn = "注意：同一任务（$taskScope）的复用会话已连续执行 $($prevSess.turnCount) 批；按 65–70% 交接规矩，建议本轮结束后用 -NewSession 换新，换前先留三样（做到哪 / 下一步 / 踩过哪些坑）"
+  $autoPending = $false
+  if ($prevSess) {
+    $sessDec = Get-SessionHandoffDecision $prevSess
+    if ($sessDec.autoNew -and ($Action -ne 'amend')) {
+      $autoPending = $true
+      $preWarn = "注意：同一任务（$taskScope）的复用会话已连续执行 $($prevSess.turnCount) 批（达到 40%–50% 交接阈值）：本单交付时总线会自动换新会话并带上上一会话答复节选（无需 -NewSession）；如果上一轮没留交接三样，正文里可提醒对方先写清做到哪 / 下一步 / 踩过哪些坑"
+    } elseif ($sessDec.warn) {
+      $preWarn = "注意：同一任务（$taskScope）的复用会话已连续执行 $($prevSess.turnCount) 批（按 40%–50% 交接阈值该准备了）；本轮请在答复开头带交接三样（做到哪 / 下一步 / 踩过哪些坑），下一单总线会自动换新会话"
+    }
   }
 
   $summary = [ordered]@{
@@ -422,7 +579,9 @@ function Invoke-Send {
     leadMismatchWarning    = $leadWarning
     sessionKey             = $sKey
     session                = $(if ($NewSession) { 'new' } else { 'reuse' })
+    autoHandoffPending     = [bool]$autoPending
     timeoutMinutes         = (Resolve-TaskTimeout -Req $req)
+    checkpointMinutes      = [int]$req.checkpointMinutes
     briefScore             = [int]$brief.score
     incompleteBrief        = [bool]$brief.incomplete
     briefMissing           = @($brief.missing)
@@ -529,10 +688,79 @@ function Invoke-Result {
     $st = if (Test-Path -LiteralPath (Join-BusIdPath 'queue\processing' $Id '.json')) { 'running' }
           elseif (Test-Path -LiteralPath (Join-BusIdPath 'queue\inbox' $Id '.json')) { 'queued' }
           else { 'pending' }
+    if ($Brief) {
+      Write-Output ("[$st] $Id ｜ 还没有结果文件（可能排队或刚被领取）")
+      return
+    }
     return (Write-Result ([ordered]@{ msgId = $Id; status = $st; hint = '还没有最终结果文件' }))
   }
-  $r | Add-Member -Force -NotePropertyName msgId -NotePropertyValue $Id
+  $r = Get-EnrichedOutboxResult -MsgId $Id -Deep:$VerifyFiles
+  if ($Brief) {
+    Write-Output (Format-OutboxBrief $r)
+    return
+  }
   return (Write-Result $r)
+}
+
+# ============ watch（v2.6.0：盯一条消息直到终态；-Brief 人读） ============
+function Invoke-Watch {
+  if ([string]::IsNullOrWhiteSpace($Id)) { throw '缺少 -Id' }
+  Assert-SafeBusId $Id '消息标识' | Out-Null
+  if ($IntervalSeconds -lt 1) { $IntervalSeconds = 1 }
+  if ($IntervalSeconds -gt 60) { $IntervalSeconds = 60 }
+  $totalSeconds = [math]::Max(1, $Seconds)
+  $deadline = (Get-Date).AddSeconds($totalSeconds)
+  $lastKey = ''
+  $outPath = Join-BusIdPath 'queue\outbox' $Id '.json'
+  $seenAny = $false
+  while ($true) {
+    $raw = Read-JsonFile $outPath
+    if ($raw) {
+      $seenAny = $true
+      $st = [string]$raw.status
+      if ($st -notin @('running', 'queued')) {
+        $view = Get-EnrichedOutboxResult -MsgId $Id -Deep:$VerifyFiles
+      } else {
+        $view = $raw
+        $view | Add-Member -Force -NotePropertyName msgId -NotePropertyValue $Id
+      }
+      $keyParts = @($st, [string]$view.phase, [string]$view.sessionId, [string]$view.lastActivityAt, [string]$view.lastSummary,
+                    [string]$view.lastArtifactAt, $(if ($view.checkpoint) { [string]$view.checkpoint.due }, ''),
+                    $(if ($view.checkpoint) { [string]$view.checkpoint.stageReported }, ''),
+                    $(if ($view.receiptCheck) { [string]$view.receiptCheck.verdict }, ''))
+      $key = ($keyParts -join '|')
+      if ($key -ne $lastKey) {
+        $lastKey = $key
+        if ($Brief) {
+          Write-Output ((Get-Date).ToString('HH:mm:ss') + '  ' + (Format-OutboxBrief $view))
+        } else {
+          $recentArts = @()
+          if ($view.recentArtifacts) { $recentArts = @($view.recentArtifacts) }
+          $slim = [ordered]@{
+            ts = (Get-Date).ToString('o'); status = $st; phase = [string]$view.phase; sessionId = [string]$view.sessionId
+            lastActivityAt = [string]$view.lastActivityAt; lastSummary = [string]$view.lastSummary
+            lastArtifactAt = [string]$view.lastArtifactAt; recentArtifacts = $recentArts
+            checkpoint = $view.checkpoint; receiptCheckVerdict = $(if ($view.receiptCheck) { [string]$view.receiptCheck.verdict } else { $null })
+          }
+          Write-Output ($slim | ConvertTo-Json -Depth 8 -Compress)
+        }
+      }
+      if ($st -notin @('running', 'queued')) { break }
+    } elseif (-not $seenAny) {
+      $pendingKey = 'no-outbox'
+      if ($pendingKey -ne $lastKey) {
+        $lastKey = $pendingKey
+        if ($Brief) { Write-Output ((Get-Date).ToString('HH:mm:ss') + "  [等待中] $Id ｜ 还没有结果文件（排队或尚未被领取）") }
+        else { Write-Output (([ordered]@{ ts = (Get-Date).ToString('o'); id = $Id; status = 'pending' }) | ConvertTo-Json -Compress) }
+      }
+    }
+    if ((Get-Date) -ge $deadline) { break }
+    Start-Sleep -Seconds $IntervalSeconds
+  }
+  if ((Get-Date) -ge $deadline) {
+    $finalSt = if ($seenAny) { [string]((Read-JsonFile $outPath).status) } else { 'pending' }
+    if ($Brief) { Write-Output ('— watch 到时（' + $totalSeconds + ' 秒），当前状态：' + $finalSt + ' —') }
+  }
 }
 
 # ============ inbox（查看已完成的回包历史） ============
@@ -540,7 +768,7 @@ function Invoke-Result {
 function Invoke-Progress {
   if ([string]::IsNullOrWhiteSpace($Id)) { throw '缺少 -Id' }
   Assert-SafeBusId $Id '消息标识' | Out-Null
-  if ([string]::IsNullOrWhiteSpace($Status)) { throw '缺少 -Status（working / waiting / blocked / done）' }
+  if ([string]::IsNullOrWhiteSpace($Status)) { throw '缺少 -Status（working / waiting / blocked / stage / done）' }
 
   $rec = Get-MsgRecord $Id
   if (-not $rec) { throw "找不到消息 $Id" }
@@ -857,12 +1085,12 @@ function Invoke-Audit {
     $md.Add("|---|---|")
     foreach ($k in $byDir.Keys) { $md.Add("| $k | $($byDir[$k]) |") }
     $md.Add("")
-    $md.Add("## 二、复用会话健康度（按任务记账；>=3 批建议按 65–70% 交接）")
+    $md.Add("## 二、复用会话健康度（按任务记账；达到 $($script:SessionWarnTurn) 批或 40%–50% 阈值即该交接；下一单总线自动换新）")
     $md.Add("")
     $md.Add("| 会话键 | sessionId | 累计批次 | 建议 | 最近活跃 |")
     $md.Add("|---|---|---|---|---|")
     foreach ($sh in $sessHealth) {
-      $flag = if ($sh.warn) { '⚠️ 建议按 65–70% 交接' } else { '✅ 正常' }
+      $flag = if ($sh.warn) { '⚠️ 已到 40%–50% 交接阈值（下一单自动换新会话）' } else { '✅ 正常' }
       $md.Add("| ``$($sh.sessionKey)`` | ``$($sh.sessionId)`` | $($sh.turnCount) | $flag | $($sh.updatedAt) |")
     }
     $md.Add("")
@@ -928,6 +1156,7 @@ function New-SessionRow {
   $agents = Get-SessionKeyAgents $Key
   $tc = 1
   try { if ($Entry.turnCount) { $tc = [int]$Entry.turnCount } } catch { $tc = 1 }
+  $dec = Get-SessionHandoffDecision $Entry
   return [ordered]@{
     sessionKey      = $Key
     from            = [string]$agents[0]
@@ -939,7 +1168,9 @@ function New-SessionRow {
     totalReplyChars = $(if ($Entry.totalReplyChars) { [int]$Entry.totalReplyChars } else { 0 })
     createdAt       = (Format-BusTimestamp $Entry.createdAt)
     updatedAt       = (Format-BusTimestamp $Entry.updatedAt)
-    health          = $(if ($tc -ge $script:SessionWarnTurn) { 'warn' } else { 'ok' })
+    health          = $(if ($dec.warn) { 'warn' } else { 'ok' })
+    autoNewOnNext   = [bool]$dec.autoNew
+    handoffDue      = [bool]($Entry.handoffDue -eq $true)
     legacy          = $Legacy
   }
 }
@@ -970,7 +1201,7 @@ function Invoke-Sessions {
     schemaVersion = $reg.version
     generatedAt   = (Get-Date).ToString('o')
     taskRule      = '会话键=from->to@cwd#<taskScope>；taskScope 优先 TaskTag，否则 root；-NewSession 强制新开'
-    handoffRule   = '被派单侧到 65–70% 主动 -NewSession；换前留三样（做到哪 / 下一步 / 踩过哪些坑）；由人类主导的会话是否换新由他决定'
+    handoffRule   = '40%–50% 交接阈值（v2.7.0 起总线强制执行）：同一任务同一会话最多连做 ' + $script:SessionAutoNewTurn + ' 批，下一单总线自动换新会话并把上一会话答复节选（优先「交接三样：做到哪 / 下一步 / 踩过哪些坑」）带进新信封，无需 -NewSession；被派单方可在答复末尾写 handoff: due 提前触发；amend 不自动换新；由人类主导的会话是否换新由他决定'
     activeCount   = $active.Count
     active        = $active
     legacyCount   = $reg.legacySessions.Count
@@ -1124,12 +1355,13 @@ function Invoke-Doctor {
   $busFiles = @(Get-ChildItem -LiteralPath $script:BusRoot -Recurse -File -ErrorAction SilentlyContinue)
   $busSizeMB = if ($busFiles.Count -gt 0) { [math]::Round((($busFiles | Measure-Object Length -Sum).Sum / 1MB), 2) } else { 0 }
 
-  # 会话健康度预警（v2.2.0：按任务记账，>=3 批提示按 65–70% 交接）
+  # 会话健康度预警（v2.7.0：按任务记账，达到 40%–50% 对应批次即该交接；下一单总线自动换新）
   $reg = Read-SessionRegistry -AllowCorrupt
   $staleSessions = @()
   foreach ($k in $reg.sessions.Keys) {
     $v = $reg.sessions[$k]
-    if ($v.turnCount -and [int]$v.turnCount -ge $script:SessionWarnTurn) {
+    $decD = Get-SessionHandoffDecision $v
+    if ($decD.warn) {
       $label = if ($v.taskScope) { [string]$v.taskScope } else { $k }
       $staleSessions += "$label（$($v.turnCount) 批）"
     }
@@ -1149,7 +1381,7 @@ function Invoke-Doctor {
   if ($paused)         { $warns += '总线当前处于 PAUSE 暂停状态' }
   if (($script:Agents -contains 'dsh') -and (-not $dshRunning)) { $warns += 'DSH 桌面端未运行（发给 DSH 的消息会排队等待）' }
   if ($legacySkillsPresent.Count -gt 0) { $warns += ('检测到旧直连 Skill 仍在活跃目录：' + ($legacySkillsPresent -join ', ')) }
-  if ($staleSessions.Count -gt 0) { $warns += ('以下任务复用会话已满 3 批，建议按 65–70% 交接（换前留三样；新任务会自动新开会话）：' + ($staleSessions -join '；')) }
+  if ($staleSessions.Count -gt 0) { $warns += ('以下任务复用会话已到 40%–50% 交接阈值（下一单总线会自动换新会话并带入上一轮节选；如需提前，答复末尾写 handoff: due）：' + ($staleSessions -join '；')) }
   if ($busSizeMB -gt 100) { $warns += ".agent-bus 目录已占 ${busSizeMB} MB，建议归档清理历史日志" }
   if ($failedItems.Count -gt 0) {
     $failedDesc = ($failedItems | ForEach-Object { '{0}（{1}）' -f $_.id, $_.reason }) -join '；'
@@ -1204,6 +1436,7 @@ function Invoke-Status {
   $failCount  = @(Get-ChildItem -LiteralPath (Join-Bus 'queue\failed') -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
 
   $recent = @()
+  $briefLines = @()
   $dir = Join-Bus 'queue\outbox'
   $files = Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue |
            Sort-Object LastWriteTime -Descending | Select-Object -First 5
@@ -1217,6 +1450,24 @@ function Invoke-Status {
       action = $(if ($r.action) { [string]$r.action } else { 'task' })
       status = [string]$r.status
     }
+    if ($Brief) {
+      $view = Get-EnrichedOutboxResult -MsgId ([string]$r.id)
+      if ($view) { $briefLines += ('  ' + (Format-OutboxBrief $view)) }
+    }
+  }
+
+  if ($Brief) {
+    $pausedTxt = if (Test-Pause) { '是（暂停接单）' } else { '否' }
+    $beatTxt = if ($dh.alive -and $dh.healthy) {
+      '在线健康（心跳 ' + [string]$dh.beatAgeSeconds + ' 秒前，v' + [string]$dh.version + '）'
+    } elseif ($dh.alive) { '进程在但心跳不健康（' + [string]$dh.healthReason + '）' } else { '不在线' }
+    $out = @()
+    $out += ('AGENT-BUS v' + $script:BusVersion + ' ｜ 守护：' + $beatTxt + ' ｜ 暂停：' + $pausedTxt)
+    $out += ('队列：待处理 ' + $inboxCount + ' ｜ 处理中 ' + $procCount + ' ｜ 失败 ' + $failCount)
+    $out += '最近 5 条：'
+    if ($briefLines.Count -gt 0) { $out += $briefLines } else { $out += '  （暂无）' }
+    Write-Output ($out -join "`r`n")
+    return
   }
 
   return (Write-Result ([ordered]@{
@@ -1238,6 +1489,7 @@ try {
     'lead'   { Invoke-Lead }
     'wait'   { Invoke-Wait }
     'result' { Invoke-Result }
+    'watch'  { Invoke-Watch }
     'progress' { Invoke-Progress }
     'inbox'  { Invoke-Inbox }
     'status' { Invoke-Status }

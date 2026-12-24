@@ -4,7 +4,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-$script:BusVersion    = '2.5.0'
+$script:BusVersion    = '2.7.0'
 $script:BinDir        = $PSScriptRoot
 $script:AgentMsgPath  = Join-Path $PSScriptRoot 'agentmsg.ps1'
 
@@ -145,7 +145,17 @@ $script:RateLimit       = 20
 $script:DupMinutes      = 5
 $script:FollowupMergeMinutes = 5    # v2.4.0：同链排队补丁的合并窗口（分钟）
 $script:FollowupMergeMaxCount = 6   # 单次最多合并几条，防止一次性灌爆
-$script:SessionWarnTurn = 3
+# v2.7.0：40%–50% 交接阈值下的批次数兜底与自动换新。
+#   同一任务同一会话最多连做 SessionAutoNewTurn 批；再派下一单时，总线自动开新会话并把上一轮答复节选带进信封。
+#   可在 bus.config.json 的 session.warnTurns / session.autoNewTurns 覆盖（autoNewTurns=0 关闭自动换新）。
+$script:SessionWarnTurn    = 2
+$script:SessionAutoNewTurn = 2
+try {
+  $cfgWarn = Get-BusCfgValue $script:BusConfig 'session.warnTurns' $null
+  if ($null -ne $cfgWarn -and [int]$cfgWarn -ge 1) { $script:SessionWarnTurn = [int]$cfgWarn }
+  $cfgAuto = Get-BusCfgValue $script:BusConfig 'session.autoNewTurns' $null
+  if ($null -ne $cfgAuto -and [int]$cfgAuto -ge 0) { $script:SessionAutoNewTurn = [int]$cfgAuto }
+} catch { }
 $script:BodyMaxChars    = 120000
 
 # ---- 单轮执行时限（上限与收尾窗口；默认值由配置决定）----
@@ -205,7 +215,7 @@ function Ensure-BusDirs {
     @(
       'queue\inbox', 'queue\processing', 'queue\outbox', 'queue\done', 'queue\failed',
       'codex\inbox', 'codex\processing', 'codex\outbox', 'codex\done', 'codex\logs', 'codex\threads',
-      'state', 'state\msgs', 'state\roots', 'state\rate', 'state\tmp', 'state\workers', 'state\progress',
+      'state', 'state\msgs', 'state\roots', 'state\rate', 'state\tmp', 'state\workers', 'state\progress', 'state\receipts',
       'logs'
     )
   }
@@ -581,6 +591,44 @@ function Get-ReusableSession {
   return $s
 }
 
+# v2.7.0：交接节选与判定 —— 答复里的「交接三样」优先截取，否则取答复开头。
+function Get-HandoffExcerpt {
+  param([string]$Reply, [int]$MaxChars = 1500)
+  if ([string]::IsNullOrWhiteSpace($Reply)) { return '' }
+  $t = $Reply.Trim()
+  $idx = $t.IndexOf('交接三样')
+  if ($idx -gt 0) { $t = $t.Substring($idx) }
+  if ($t.Length -gt $MaxChars) { $t = $t.Substring(0, $MaxChars) + '…' }
+  return $t
+}
+
+function Test-ReplyHandoffDue {
+  param([string]$Reply)
+  if ([string]::IsNullOrWhiteSpace($Reply)) { return $false }
+  return [bool]($Reply -match '(?im)^\s*handoff\s*[:：]\s*due\b')
+}
+
+# 返回 @{ autoNew; warn; reason; turnCount }
+function Get-SessionHandoffDecision {
+  param($Entry)
+  $r = @{ autoNew = $false; warn = $false; reason = $null; turnCount = 0 }
+  if (-not $Entry) { return $r }
+  $tc = 1
+  try { if ($Entry.turnCount) { $tc = [int]$Entry.turnCount } } catch { $tc = 1 }
+  $r.turnCount = $tc
+  if ($Entry.handoffDue -eq $true) {
+    $r.autoNew = $true; $r.warn = $true
+    $r.reason = '上一会话已标记交接（handoff: due）'
+  } elseif (($script:SessionAutoNewTurn -ge 1) -and ($tc -ge $script:SessionAutoNewTurn)) {
+    $r.autoNew = $true; $r.warn = $true
+    $r.reason = ('同一任务会话已连续执行 {0} 批（达到 40%–50% 交接阈值）' -f $tc)
+  } elseif (($script:SessionWarnTurn -ge 1) -and ($tc -ge $script:SessionWarnTurn)) {
+    $r.warn = $true
+    $r.reason = ('同一任务会话已连续执行 {0} 批' -f $tc)
+  }
+  return $r
+}
+
 function Set-ReusableSession {
   param(
     [string]$Key,
@@ -589,7 +637,10 @@ function Set-ReusableSession {
     [string]$TaskId,
     [string]$TaskScope = '',
     [int]$ReplyChars = 0,
-    [bool]$Reused = $false
+    [bool]$Reused = $false,
+    [string]$ReplyText = '',
+    [bool]$HandoffDue = $false,
+    [string]$HandoffFrom = ''
   )
   if ([string]::IsNullOrWhiteSpace($Key) -or [string]::IsNullOrWhiteSpace($SessionId)) { return $null }
   $normCwd = Normalize-BusPath $Cwd
@@ -602,6 +653,8 @@ function Set-ReusableSession {
     $totalChars = [math]::Max(0, $ReplyChars)
     $firstTaskId = $TaskId
     $createdAt = $now
+    $prevExcerpt = ''
+    $prevExcerptAt = $null
     if ($sameSession -and $Reused) {
       $oldTurns = 1
       try { if ($prev.turnCount) { $oldTurns = [int]$prev.turnCount } } catch { $oldTurns = 1 }
@@ -611,18 +664,25 @@ function Set-ReusableSession {
       $totalChars = $oldChars + [math]::Max(0, $ReplyChars)
       if ($prev.firstTaskId) { $firstTaskId = [string]$prev.firstTaskId }
       if ($prev.createdAt) { $createdAt = Format-BusTimestamp $prev.createdAt } elseif ($prev.updatedAt) { $createdAt = Format-BusTimestamp $prev.updatedAt }
+      if ($prev.lastReplyExcerpt) { $prevExcerpt = [string]$prev.lastReplyExcerpt; $prevExcerptAt = $prev.lastReplyAt }
     }
+    $excerpt = Get-HandoffExcerpt $ReplyText
+    if ([string]::IsNullOrWhiteSpace($excerpt)) { $excerpt = $prevExcerpt; if (-not $excerpt) { $excerpt = '' } } else { $prevExcerptAt = $now }
     $entry = [ordered]@{
-      sessionId       = $SessionId
-      cwd             = $normCwd
-      taskScope       = $TaskScope
-      taskId          = $TaskId
-      firstTaskId     = $firstTaskId
-      createdAt       = $createdAt
-      updatedAt       = $now
-      turnCount       = $turnCount
-      totalReplyChars = $totalChars
+      sessionId        = $SessionId
+      cwd              = $normCwd
+      taskScope        = $TaskScope
+      taskId           = $TaskId
+      firstTaskId      = $firstTaskId
+      createdAt        = $createdAt
+      updatedAt        = $now
+      turnCount        = $turnCount
+      totalReplyChars  = $totalChars
+      lastReplyExcerpt = $excerpt
+      lastReplyAt      = $(if ($excerpt) { $prevExcerptAt } else { $null })
+      handoffDue       = [bool]$HandoffDue
     }
+    if (-not [string]::IsNullOrWhiteSpace($HandoffFrom)) { $entry['handoffFrom'] = $HandoffFrom }
     $reg.sessions[$Key] = $entry
     Write-JsonAtomic (Join-Bus 'state\sessions.json') ([ordered]@{
       version        = 3
@@ -1307,16 +1367,26 @@ function Get-FilesModifiedBetween {
 function Get-BriefAssessment {
   param($Req, [string]$WriteScope = '', [switch]$ReadOnly, [int]$TimeoutMinutes = 0)
   $action = if ($Req -and $Req.action) { [string]$Req.action } else { 'task' }
+  $acceptedHeadings = [ordered]@{
+    '目标'       = @('目标', '任务目标', '背景与目标', '目的')
+    '交付物'     = @('交付物', '必须交付', '交付', '产物', '输出', '目标文件', '成果')
+    '写域'       = @('写域', '允许写', '写入范围', '只改（或发送时带 -WriteScope）')
+    '格式与口径' = @('格式与口径', '格式', '口径', '体例', '风格', '模板', '字数', '篇幅')
+    '参考材料'   = @('参考材料', '参考', '材料', '依据', '输入', '底账', '资料', '数据源')
+    '验收标准'   = @('验收标准', '验收', '合格', '完成标准', '质量要求', '必须包含', '判定标准')
+    '时限'       = @('时限', '截止', '工期', '时间要求', 'deadline（或发送时带 -TimeoutMinutes）')
+  }
   $result = [ordered]@{
-    checked    = $false
-    action     = $action
-    score      = 0
-    total      = 7
-    found      = @()
-    missing    = @()
-    critical   = @()
-    incomplete = $false
-    hint       = $null
+    checked          = $false
+    action           = $action
+    score            = 0
+    total            = 7
+    found            = @()
+    missing          = @()
+    critical         = @()
+    incomplete       = $false
+    hint             = $null
+    acceptedHeadings = $acceptedHeadings
   }
   if ($action -ne 'task') {
     $result.hint = '非首发任务（增量/返工/异议），不做任务书完整性评估'
@@ -1355,24 +1425,519 @@ function Get-BriefAssessment {
   $result.score = $found.Count
   $result.critical = @($critical)
   $result.incomplete = ($critical.Count -gt 0)
+  # v2.6.0：标题可带 Markdown / 中文序号 / 小数编号 / 括号编号；提示里直接给出可照抄的写法。
+  $examples = @{
+    '目标'       = '## 一、目标'
+    '交付物'     = '## 四、必须交付（列明文件名）'
+    '写域'       = '## 写域（或发送时带 -WriteScope）'
+    '格式与口径' = '## 二、口径'
+    '参考材料'   = '## 参考材料'
+    '验收标准'   = '## 4.6 验收标准（怎样算做完）'
+    '时限'       = '## 时限（或发送时带 -TimeoutMinutes）'
+  }
+  $missingTips = @()
+  foreach ($mk in @($missing)) {
+    if ($examples.ContainsKey([string]$mk)) { $missingTips += ($examples[[string]$mk]) }
+  }
   if ($result.incomplete) {
-    $result.hint = ('任务书缺关键项：' + ($critical -join '；') + '。现在发也不会被拦，但收件方大概率要靠追问补齐——补完再发能省一轮 token。')
+    $result.hint = ('任务书缺关键项：' + ($critical -join '；') + '。写法示例：' + ($missingTips -join '；') + '。标题可带 Markdown/中文序号/括号或小数编号（如 一、/（一）/1./4.6），也可写成「验收标准：…」这样的字段行。现在发也不会被拦，但收件方大概率要靠追问补齐。')
   } elseif ($missing.Count -gt 0) {
-    $result.hint = ('任务书基本可用，仍可补：' + ($missing -join '、'))
+    $result.hint = ('任务书基本可用，仍可补：' + ($missing -join '、') + '。写法示例：' + ($missingTips -join '；'))
   }
   return $result
+}
+
+function ConvertTo-BriefHeadingText {
+  param([string]$Line)
+  $t = ([string]$Line).Trim()
+  if (-not $t) { return '' }
+  for ($i = 0; $i -lt 3; $i++) {
+    $before = $t
+    $t = $t -replace '^>\s*', ''
+    $t = $t -replace '^#{1,6}\s*', ''
+    $t = $t -replace '^[-*•·]\s+', ''
+    if ($t -eq $before) { break }
+  }
+  $t = $t.Trim()
+  # 标题行里的粗体标记可能在冒号前（**验收标准**：…），直接全部去掉 ** 更稳
+  $t = $t -replace '\*\*', ''
+  $t = $t -replace '^\*{1,2}', '' -replace '\*{1,2}$', ''
+  for ($i = 0; $i -lt 2; $i++) {
+    $before = $t
+    $t = $t -replace '^(?:第?[一二三四五六七八九十百零〇]+[章节部分条]?[、.．:：)）]\s*)', ''
+    $t = $t -replace '^(?:[（(][一二三四五六七八九十百零〇0-9]+[)）]\s*)', ''
+    # 小数编号整体剥离（4.6 / 4.6. / 4.6 ），避免只剥掉 "4." 留下 "6 验收标准"
+    $t = $t -replace '^(?:[0-9]+(?:\.[0-9]+)+(?:[、.．:：)）])?\s*(?=\S)|[0-9]+[、.．:：)）]\s*|[0-9]+\s+(?=\S))', ''
+    $t = $t -replace '^(?:[A-Za-z][、.．:：)）]\s*)', ''
+    $t = $t.Trim()
+    $t = $t -replace '\*\*', ''
+    $t = $t -replace '^\*{1,2}', '' -replace '\*{1,2}$', ''
+    $t = $t.Trim()
+    if ($t -eq $before) { break }
+  }
+  return $t.Trim()
 }
 
 function Test-BriefHeading {
   param([string[]]$Lines = @(), [string[]]$Names = @())
   foreach ($ln in @($Lines)) {
-    $t = ([string]$ln).TrimStart([char[]]@('#', '*', '-', ' ', '　'))
+    $t = ConvertTo-BriefHeadingText ([string]$ln)
+    if (-not $t) { continue }
     foreach ($n in @($Names)) {
-      if ($t.StartsWith($n)) { return $true }
+      if ($t.StartsWith($n, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
       if ($t -match ('^' + [regex]::Escape($n) + '\s*[：:]')) { return $true }
+      # 标题行里关键词靠后也算（如「4.6 验收标准（怎样算做完）」「关于本任务的验收标准」）；
+      # 只对短行生效，避免把长段落里的“目标/依据/模板”等普通用词误判成小节标题。
+      if ($t.Length -le 36 -and ($t.IndexOf($n, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) { return $true }
     }
   }
   return $false
+}
+
+# ---------- 阶段交卷（v2.6.0） ----------
+# 默认在时限的 1/4 处（夹在 5~30 分钟）安排一次“阶段交卷”：先落盘当前版本 + stage 进度，再继续。
+# 时限不足 10 分钟的小任务不自动加阶段提醒（收尾窗口本身已够用）。
+function Get-AutoCheckpointMinutes {
+  param([int]$TimeoutMinutes)
+  if ($TimeoutMinutes -lt 10) { return 0 }
+  $m = [int][math]::Floor($TimeoutMinutes * 0.25)
+  if ($m -lt 5) { $m = 5 }
+  if ($m -gt 30) { $m = 30 }
+  return $m
+}
+
+# 阶段交卷点必须早于收尾窗口起点，否则交卷指令会和收尾指令撞车。
+function Test-CheckpointWindowFits {
+  param([int]$CheckpointMinutes, [int]$TimeoutMinutes)
+  if ($CheckpointMinutes -le 0) { return $true }
+  $timeoutSec = $TimeoutMinutes * 60
+  $grace = Get-HandInGraceSeconds $timeoutSec
+  if ($grace -le 0) { return (($CheckpointMinutes * 60) -lt $timeoutSec) }
+  return (($CheckpointMinutes * 60) -lt ($timeoutSec - $grace))
+}
+
+function Get-ProgressEntries {
+  param([string]$Id)
+  $list = New-Object System.Collections.Generic.List[object]
+  if (-not (Test-SafeBusId $Id)) { return @() }
+  $p = Join-BusIdPath 'state\progress' $Id '.jsonl'
+  if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return @() }
+  try {
+    $raw = Read-TextBomless $p
+    foreach ($line in ($raw -split "`n")) {
+      $t = ([string]$line).Trim()
+      if (-not $t) { continue }
+      try {
+        $o = $t | ConvertFrom-Json
+        if ($o) {
+          # PS 5.1 会把 ISO 时间字符串自动转成 DateTime；统一回 ISO 字符串，避免 outbox 里出现本地化的 "12/20/2026 ..."。
+          if ($o.ts) { $o | Add-Member -Force -NotePropertyName ts -NotePropertyValue (Format-BusTimestamp $o.ts) }
+          $list.Add($o)
+        }
+      } catch { }
+    }
+  } catch { }
+  return @($list.ToArray())
+}
+
+function Get-LatestProgressEntry {
+  param([string]$Id)
+  $all = @(Get-ProgressEntries -Id $Id)
+  if ($all.Count -eq 0) { return $null }
+  return $all[$all.Count - 1]
+}
+
+# ---------- 自动回执 receipt.json 与产物核验（v2.6.0） ----------
+# CSV/TSV 的记录数：按 RFC 4180 的引号规则逐字符数，正确处理字段内换行与双引号转义。
+function Get-DelimitedRecordCount {
+  param([string]$Text)
+  if ([string]::IsNullOrEmpty($Text)) { return 0 }
+  $quote = [char]34
+  $cr = [char]13
+  $lf = [char]10
+  $records = 0
+  $inQuotes = $false
+  $hasContent = $false
+  $i = 0
+  $len = $Text.Length
+  if ($len -gt 0 -and $Text[0] -eq [char]0xFEFF) { $i = 1 }
+  while ($i -lt $len) {
+    $ch = $Text[$i]
+    if ($inQuotes) {
+      if ($ch -eq $quote) {
+        if (($i + 1 -lt $len) -and ($Text[$i + 1] -eq $quote)) { $i += 2; continue }
+        $inQuotes = $false
+      }
+      $i++
+      continue
+    }
+    if ($ch -eq $quote) { $inQuotes = $true; $hasContent = $true; $i++; continue }
+    if ($ch -eq $cr -or $ch -eq $lf) {
+      if ($ch -eq $cr -and ($i + 1 -lt $len) -and ($Text[$i + 1] -eq $lf)) { $i++ }
+      if ($hasContent) { $records++ }
+      $hasContent = $false
+      $i++
+      continue
+    }
+    if (-not [char]::IsWhiteSpace($ch)) { $hasContent = $true }
+    $i++
+  }
+  if ($hasContent) { $records++ }
+  return $records
+}
+
+function Get-TextFileMetrics {
+  param([string]$Path)
+  $res = [ordered]@{ recordCount = $null; countKind = $null; lineCount = $null }
+  try {
+    $ext = [System.IO.Path]::GetExtension([string]$Path).ToLowerInvariant()
+    if (@('.csv', '.tsv') -contains $ext) {
+      $txt = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+      $total = Get-DelimitedRecordCount $txt
+      $dataRows = if ($total -gt 0) { $total - 1 } else { 0 }
+      $res.recordCount = [int]$dataRows
+      $res.countKind = 'csvDataRows'
+    } elseif (@('.jsonl', '.ndjson') -contains $ext) {
+      $n = 0
+      foreach ($ln in [System.IO.File]::ReadLines($Path, [System.Text.Encoding]::UTF8)) {
+        if (-not [string]::IsNullOrWhiteSpace($ln)) { $n++ }
+      }
+      $res.recordCount = [int]$n
+      $res.countKind = 'jsonlLines'
+    } elseif ($ext -eq '.json') {
+      try {
+        $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+        if ($raw.Length -gt 0 -and $raw[0] -eq [char]0xFEFF) { $raw = $raw.Substring(1) }
+        $o = $raw | ConvertFrom-Json
+        if ($o -is [System.Array]) {
+          $res.recordCount = [int]@($o).Count
+          $res.countKind = 'jsonArrayItems'
+        }
+      } catch { }
+    } elseif (@('.md', '.markdown', '.txt', '.log', '.rst') -contains $ext) {
+      $lines = [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)
+      $res.lineCount = [int]@($lines).Count
+      $res.countKind = 'lines'
+    }
+  } catch { }
+  return $res
+}
+
+function New-BusAutoReceipt {
+  param(
+    [string]$MsgId = '',
+    [string[]]$Files = @(),
+    [string]$Status = 'done',
+    [string]$Cwd = '',
+    [string]$WriteScope = '',
+    [string]$GeneratedAt = '',
+    [string]$ErrorText = '',
+    [string[]]$Warnings = @(),
+    [string]$Quality = ''
+  )
+  if ([string]::IsNullOrWhiteSpace($GeneratedAt)) { $GeneratedAt = (Get-Date).ToString('o') }
+  $outcome = switch ([string]$Status) {
+    'done'    { 'succeeded' }
+    'partial' { 'partial' }
+    default   { 'failed' }
+  }
+  $warnList = @(@($Warnings) | ForEach-Object { [string]$_ } | Where-Object { $_ })
+  if ([string]::IsNullOrWhiteSpace($Quality)) {
+    $Quality = if (([string]$Status -eq 'done') -and ($warnList.Count -eq 0)) { 'pass' } else { 'warn' }
+  }
+  $fileList = New-Object System.Collections.Generic.List[object]
+  $hashMap = [ordered]@{}
+  $missing = @()
+  $seen = @{}
+  $cwdFull = if ([string]::IsNullOrWhiteSpace($Cwd)) { '' } else { (Normalize-BusPath $Cwd).TrimEnd('\') }
+  foreach ($raw in @($Files)) {
+    if ([string]::IsNullOrWhiteSpace([string]$raw)) { continue }
+    $full = ''
+    try { $full = [System.IO.Path]::GetFullPath([string]$raw) } catch { continue }
+    $key = $full.ToLowerInvariant()
+    if ($seen.ContainsKey($key)) { continue }
+    $seen[$key] = $true
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { $missing += $full; continue }
+    try {
+      $fi = Get-Item -LiteralPath $full
+      $sha = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash
+      $metrics = Get-TextFileMetrics -Path $full
+      $rel = $null
+      if ($cwdFull -and $full.StartsWith($cwdFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $rel = $full.Substring($cwdFull.Length).TrimStart('\')
+      }
+      $entry = [ordered]@{
+        path        = $full
+        relativePath = $rel
+        sizeBytes   = [long]$fi.Length
+        sha256      = $sha
+        modifiedAt  = $fi.LastWriteTime.ToString('o')
+        recordCount = $metrics.recordCount
+        countKind   = $metrics.countKind
+        lineCount   = $metrics.lineCount
+      }
+      $fileList.Add($entry)
+      $hashMap[$full] = $sha
+    } catch {
+      $missing += ('读取失败：' + $full + '（' + $_.Exception.Message + '）')
+    }
+  }
+  $filesArr = @($fileList.ToArray())
+  $blockers = @()
+  if (-not [string]::IsNullOrWhiteSpace($ErrorText)) { $blockers += $ErrorText }
+  $ver = ('总线自动生成（agent-bus v{0}，{1}）：逐个文件实算大小/SHA256；CSV/TSV=数据行（不含表头、正确处理引号内换行）、JSONL=非空行、JSON 数组=元素数、Markdown/文本=行数。' -f $script:BusVersion, $GeneratedAt)
+  return [ordered]@{
+    schema        = 'agentbus-auto-receipt/1'
+    kind          = 'agentbus-auto-receipt'
+    autoGenerated = $true
+    msgId         = $MsgId
+    status        = [string]$Status
+    outcome       = $outcome
+    quality       = $Quality
+    generatedAt   = $GeneratedAt
+    generatedBy   = ('agent-bus ' + $script:BusVersion)
+    cwd           = $Cwd
+    writeScope    = $WriteScope
+    artifactCount = $filesArr.Count
+    files         = $filesArr
+    hashes        = $hashMap
+    verification  = $ver
+    blockers      = @($blockers)
+    warnings      = @($warnList)
+    missingFiles  = @($missing)
+    note          = '本回执由总线在收口时按磁盘最终文件自动生成；正文/中文回执里的数字若与本回执不一致，以本回执和磁盘最终文件为准。'
+  }
+}
+
+function Resolve-BusRelativePath {
+  param([string]$PathText, [string]$BaseDir = '')
+  $p = ([string]$PathText).Trim().Trim('`').Trim('"').Trim("'")
+  if ([string]::IsNullOrWhiteSpace($p)) { return '' }
+  if ($p -match '^[A-Za-z]:[\\/]' -or [System.IO.Path]::IsPathRooted($p)) { return [System.IO.Path]::GetFullPath($p) }
+  if (-not [string]::IsNullOrWhiteSpace($BaseDir)) { return [System.IO.Path]::GetFullPath((Join-Path $BaseDir $p)) }
+  return [System.IO.Path]::GetFullPath($p)
+}
+
+# 用回执里记录的大小/时间/SHA256/记录数核对现在的磁盘文件。
+# 不带 -Deep：先看存在性、大小、mtime（以及记录数，若有）；-Deep：实算 SHA256 与记录数。
+function Test-ReceiptFiles {
+  param($Receipt, [switch]$Deep)
+  $problems = @()
+  $items = @()
+  $files = @()
+  if ($Receipt -and $Receipt.files) { $files = @($Receipt.files) }
+  $baseDir = ''
+  if ($Receipt -and $Receipt.cwd) { $baseDir = [string]$Receipt.cwd }
+  foreach ($f in $files) {
+    $pathText = ''
+    $expSha = ''
+    $expSize = $null
+    $expCount = $null
+    $expMod = ''
+    $expKind = ''
+    if ($f -is [string]) {
+      $pathText = [string]$f
+    } else {
+      $pathText = [string]$f.path
+      if ($f.sha256) { $expSha = ([string]$f.sha256).ToUpperInvariant() }
+      if ($null -ne $f.sizeBytes) { $expSize = [long]$f.sizeBytes }
+      if ($null -ne $f.recordCount) { $expCount = [long]$f.recordCount }
+      if ($f.modifiedAt) { $expMod = [string]$f.modifiedAt }
+      if ($f.countKind) { $expKind = [string]$f.countKind }
+    }
+    if ([string]::IsNullOrWhiteSpace($pathText)) { $problems += '回执里有一项文件缺 path'; continue }
+    $full = ''
+    try { $full = Resolve-BusRelativePath -PathText $pathText -BaseDir $baseDir } catch { $problems += ('回执里的路径非法：' + $pathText); continue }
+    $item = [ordered]@{
+      path = $full; status = 'ok'; expectedSizeBytes = $expSize; actualSizeBytes = $null
+      expectedSha256 = $expSha; actualSha256 = $null; expectedRecordCount = $expCount; actualRecordCount = $null
+      mtimeChanged = $false; hashChecked = $false
+    }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+      $item.status = 'missing'
+      $problems += ('产物缺失：' + $full)
+      $items += $item
+      continue
+    }
+    try {
+      $fi = Get-Item -LiteralPath $full
+      $item.actualSizeBytes = [long]$fi.Length
+      if ($null -ne $expSize -and $expSize -ne [long]$fi.Length) {
+        $item.status = 'size_mismatch'
+        $problems += ('大小不一致：' + $full + '（回执 ' + $expSize + ' 字节 / 现在 ' + $fi.Length + ' 字节）')
+      }
+      if ($expMod) {
+        try {
+          $expDt = ConvertTo-BusDateTime $expMod
+          $diff = [math]::Abs(($fi.LastWriteTime - $expDt).TotalSeconds)
+          if ($diff -gt 1.0) { $item.mtimeChanged = $true }
+        } catch { }
+      }
+      $needHash = [bool]$Deep -or ($expSha -and (-not $expMod))
+      if ($needHash -and $expSha) {
+        $actualSha = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToUpperInvariant()
+        $item.actualSha256 = $actualSha
+        $item.hashChecked = $true
+        if ($actualSha -ne $expSha) {
+          if ($item.status -eq 'ok') { $item.status = 'hash_mismatch' }
+          $problems += ('SHA256 不一致（内容已变）：' + $full)
+        }
+      }
+      $needMetrics = [bool]$Deep -or ($null -ne $expCount)
+      if ($needMetrics) {
+        $metrics = Get-TextFileMetrics -Path $full
+        if ($null -ne $metrics.recordCount) {
+          $item.actualRecordCount = $metrics.recordCount
+          if ($null -ne $expCount -and [long]$expCount -ne [long]$metrics.recordCount) {
+            if ($item.status -eq 'ok') { $item.status = 'count_mismatch' }
+            $problems += ('记录数不一致：' + $full + '（回执 ' + $expCount + ' / 现在 ' + $metrics.recordCount + '，' + [string]$metrics.countKind + '）')
+          }
+        }
+      }
+      if ($item.status -eq 'ok' -and $item.mtimeChanged) {
+        if (-not $item.hashChecked) {
+          $item.status = 'changed_since_receipt'
+          $problems += ('文件修改时间与收口回执不符（可能被改写；加 -VerifyFiles 可复核哈希）：' + $full)
+        } else {
+          $problems += ('提示（内容哈希未变，仅修改时间变了）：' + $full)
+        }
+      }
+    } catch {
+      $item.status = 'read_error'
+      $problems += ('读取核验失败：' + $full + '（' + $_.Exception.Message + '）')
+    }
+    $items += $item
+  }
+  $fatalProblems = @($problems | Where-Object { $_ -notmatch '^提示（' })
+  $ok = ($fatalProblems.Count -eq 0)
+  $msg = if ($ok) {
+    ('产物与收口回执一致（' + @($items).Count + ' 个文件；' + $(if ($Deep) { '已核对 SHA256/记录数/大小/时间' } else { '已核对存在性/大小/时间/记录数' }) + '）')
+  } else {
+    ('回执与产物不一致，请以最终文件为准：' + ($fatalProblems -join '；'))
+  }
+  return [ordered]@{
+    ok = $ok; verdict = $(if ($ok) { 'ok' } else { 'mismatch' }); deep = [bool]$Deep
+    checkedAt = (Get-Date).ToString('o'); fileCount = @($items).Count
+    files = @($items); problems = @($fatalProblems); notes = @($problems | Where-Object { $_ -match '^提示（' }); message = $msg
+  }
+}
+
+function Get-DeclaredReceiptFromReply {
+  param([string]$Reply)
+  if ([string]::IsNullOrWhiteSpace($Reply)) { return $null }
+  $m = [regex]::Match($Reply, '(?im)^\s*receipt\s*[:：]\s*(.+?)\s*$')
+  if (-not $m.Success) { return $null }
+  $raw = $m.Groups[1].Value.Trim().Trim('`').Trim('"').Trim("'")
+  if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+  return $raw
+}
+
+function Test-DeclaredReceipt {
+  param([string]$PathRaw, [string]$BaseDir = '', [switch]$Deep)
+  $out = [ordered]@{
+    declaredPath = $PathRaw; resolvedPath = $null; exists = $false; valid = $false
+    ok = $false; verdict = 'missing'; fileCount = 0; problems = @(); message = ''
+  }
+  try { $out.resolvedPath = Resolve-BusRelativePath -PathText $PathRaw -BaseDir $BaseDir } catch { $out.message = ('回执路径非法：' + $PathRaw); return $out }
+  if (-not (Test-Path -LiteralPath $out.resolvedPath -PathType Leaf)) {
+    $out.message = ('中文回执声明的 receipt 文件不存在：' + $out.resolvedPath)
+    return $out
+  }
+  $out.exists = $true
+  $decl = Read-JsonFile $out.resolvedPath
+  if (-not $decl) { $out.message = ('回执文件无法解析为 JSON：' + $out.resolvedPath); return $out }
+  $out.valid = $true
+  $base = if (-not [string]::IsNullOrWhiteSpace($BaseDir)) { $BaseDir } else { Split-Path -Parent $out.resolvedPath }
+  $files = @()
+  if ($decl.files) { $files = @($decl.files) }
+  $out.fileCount = @($files).Count
+  $problems = @()
+  $items = @()
+  $seen = 0
+  foreach ($f in $files) {
+    $pathText = ''; $sha = ''; $size = $null; $rc = $null
+    if ($f -is [string]) { $pathText = [string]$f }
+    else {
+      $pathText = [string]$f.path
+      if ($f.sha256) { $sha = ([string]$f.sha256).ToUpperInvariant() }
+      if ($null -ne $f.sizeBytes) { $size = [long]$f.sizeBytes }
+      if ($null -ne $f.recordCount) { $rc = [long]$f.recordCount }
+    }
+    if ([string]::IsNullOrWhiteSpace($pathText)) { $problems += '声明回执里有一项缺 path'; continue }
+    $full = ''
+    try { $full = Resolve-BusRelativePath -PathText $pathText -BaseDir $base } catch { $problems += ('声明回执路径非法：' + $pathText); continue }
+    $it = [ordered]@{ path = $full; status = 'ok'; expectedSha256 = $sha; actualSha256 = $null; expectedRecordCount = $rc; actualRecordCount = $null }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+      $it.status = 'missing'; $problems += ('声明回执列出的产物不存在：' + $full); $items += $it; continue
+    }
+    try {
+      $fi = Get-Item -LiteralPath $full
+      if ($null -ne $size -and $size -ne [long]$fi.Length) {
+        $it.status = 'size_mismatch'; $problems += ('声明回执大小与实际不符：' + $full + '（声明 ' + $size + ' / 实际 ' + $fi.Length + '）')
+      }
+      if ($sha) {
+        $actual = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToUpperInvariant()
+        $it.actualSha256 = $actual
+        if ($actual -ne $sha) { if ($it.status -eq 'ok') { $it.status = 'hash_mismatch' }; $problems += ('声明回执 SHA256 与实际不符：' + $full) }
+      }
+      if ($null -ne $rc) {
+        $metrics = Get-TextFileMetrics -Path $full
+        $it.actualRecordCount = $metrics.recordCount
+        if ($null -ne $metrics.recordCount -and [long]$metrics.recordCount -ne $rc) {
+          if ($it.status -eq 'ok') { $it.status = 'count_mismatch' }; $problems += ('声明回执记录数与实际不符：' + $full + '（声明 ' + $rc + ' / 实际 ' + $metrics.recordCount + '）')
+        }
+      }
+    } catch { $problems += ('声明回执核验失败：' + $full + '（' + $_.Exception.Message + '）'); $it.status = 'read_error' }
+    $items += $it
+    $seen++
+  }
+  $out.ok = ($problems.Count -eq 0)
+  $out.verdict = if ($out.ok) { 'ok' } else { 'mismatch' }
+  $out.problems = @($problems)
+  $out['files'] = @($items)
+  $out.message = if ($out.ok) { ('中文回执声明的 receipt 文件与磁盘一致（' + $seen + ' 个文件）') } else { ('回执与产物不一致，请以最终文件为准：' + ($problems -join '；')) }
+  return $out
+}
+
+# result/watch 的统一核验入口：自动 receipt.json + 回复里声明的 receipt: <路径>。
+function Get-BusReceiptCheck {
+  param($OutMsg, [string]$MsgId = '', [switch]$Deep)
+  $id = if (-not [string]::IsNullOrWhiteSpace($MsgId)) { $MsgId } else { [string]$OutMsg.id }
+  $receiptPath = ''
+  try { $receiptPath = if ($OutMsg -and $OutMsg.receiptPath) { [string]$OutMsg.receiptPath } else { Join-BusIdPath 'state\receipts' $id '.json' } } catch { $receiptPath = '' }
+  $auto = $null
+  if ($receiptPath -and (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { $auto = Read-JsonFile $receiptPath }
+  $autoCheck = if ($auto) { Test-ReceiptFiles -Receipt $auto -Deep:$Deep } else { $null }
+  $declaredRaw = if ($OutMsg) { Get-DeclaredReceiptFromReply ([string]$OutMsg.reply) } else { $null }
+  $declaredCheck = $null
+  if ($declaredRaw) {
+    $base = if ($OutMsg -and $OutMsg.cwd) { Normalize-BusPath ([string]$OutMsg.cwd) } else { '' }
+    $declaredCheck = Test-DeclaredReceipt -PathRaw $declaredRaw -BaseDir $base -Deep:$Deep
+  }
+  $problems = @()
+  if ($autoCheck -and (-not $autoCheck.ok)) { $problems += @($autoCheck.problems) }
+  if ($declaredCheck -and (-not $declaredCheck.ok)) { $problems += @($declaredCheck.problems) }
+  $ok = ($problems.Count -eq 0)
+  $verdict = if (-not $auto -and -not $declaredCheck) { 'no_receipt' } elseif ($ok) { 'ok' } else { 'mismatch' }
+  $message = ''
+  if ($verdict -eq 'no_receipt') {
+    $message = '该消息没有自动 receipt.json，也没有声明 receipt 文件（旧版本消息，无法核验）'
+  } elseif ($verdict -eq 'ok') {
+    $parts = @()
+    if ($autoCheck) { $parts += ('自动回执：' + $autoCheck.message) }
+    if ($declaredCheck) { $parts += ('声明回执：' + $declaredCheck.message) }
+    $message = ($parts -join '；')
+  } else {
+    $message = ('回执与产物不一致，请以最终文件为准：' + (($problems | Select-Object -Unique) -join '；'))
+  }
+  return [ordered]@{
+    ok = $ok; verdict = $verdict; deep = [bool]$Deep; checkedAt = (Get-Date).ToString('o')
+    message = $message; problems = @($problems | Select-Object -Unique)
+    receiptPath = $(if ($receiptPath) { $receiptPath } else { $null })
+    receipt = $auto
+    auto = $autoCheck
+    declared = $declaredCheck
+  }
 }
 
 # 同会话在队/在跑的消息数（-DryRun 用）
@@ -1483,6 +2048,19 @@ function Test-MsgGuard {
     $tm = 0
     if (-not [int]::TryParse([string]$Req.timeoutMinutes, [ref]$tm)) { return ("timeoutMinutes 非法（'{0}' 不是整数）" -f [string]$Req.timeoutMinutes) }
     if ($tm -lt 1 -or $tm -gt $script:MaxTimeoutMinutes) { return "timeoutMinutes 越界（$tm，允许 1..$($script:MaxTimeoutMinutes)）" }
+  }
+
+  # 阶段交卷（v2.6.0）：0=关闭，正整数=开工后第 N 分钟先交一版；必须早于收尾窗口起点。
+  if ($null -ne $Req.checkpointMinutes -and -not [string]::IsNullOrWhiteSpace([string]$Req.checkpointMinutes)) {
+    $cpm = 0
+    if (-not [int]::TryParse([string]$Req.checkpointMinutes, [ref]$cpm)) { return ("checkpointMinutes 非法（'{0}' 不是整数）" -f [string]$Req.checkpointMinutes) }
+    if ($cpm -lt 0 -or $cpm -gt $script:MaxTimeoutMinutes) { return "checkpointMinutes 越界（$cpm，允许 0..$($script:MaxTimeoutMinutes)，0=关闭）" }
+    if ($cpm -gt 0) {
+      $effTimeout = Resolve-TaskTimeout -Req $Req
+      if (-not (Test-CheckpointWindowFits -CheckpointMinutes $cpm -TimeoutMinutes $effTimeout)) {
+        return ("checkpointMinutes 太晚（第 $cpm 分钟）：必须早于本轮 $effTimeout 分钟时限的收尾窗口起点，给最终收尾留时间")
+      }
+    }
   }
 
   if ($Req.blind) {
@@ -1771,6 +2349,25 @@ function New-EnvelopeText {
   )
   if ($Req.taskTag)    { $lines += ('任务标签 : ' + [string]$Req.taskTag) }
   if ($SessionKey)     { $lines += ('会话键   : ' + $SessionKey) }
+  # v2.7.0：把会话批次与交接要求直接写进信封，被派单方不再靠猜；到点由总线自动换新会话
+  $batchNum = 0
+  try { if ($Req.sessionBatch) { $batchNum = [int]$Req.sessionBatch } } catch { $batchNum = 0 }
+  if ($batchNum -ge 1) {
+    $autoTurnsTxt = if ($script:SessionAutoNewTurn -ge 1) { ('同一任务同一会话最多连做 ' + $script:SessionAutoNewTurn + ' 批，下一单总线会自动换新会话，不必 -NewSession') } else { '满额后由派单方用 -NewSession 换新' }
+    $lines += ('会话批次 : 本任务同会话第 ' + $batchNum + ' 批（上下文到 40%–50% 是交接阈值；' + $autoTurnsTxt + '）')
+  }
+  if ($Req.autoHandoff) {
+    $hReason = if ($Req.handoffReason) { [string]$Req.handoffReason } else { '上一会话已到 40%–50% 交接阈值' }
+    $lines += ('会话交接 : ' + $hReason + '——总线已自动开新会话；以下为上一会话最后答复节选，请据此衔接（产物仍在原路径，必要时直接读，不要重复已完成的活）')
+    $hExcerpt = ''
+    try { if ($Req.handoffExcerpt) { $hExcerpt = ([string]$Req.handoffExcerpt -replace "`r?`n", ' / ') } } catch { $hExcerpt = '' }
+    if (-not [string]::IsNullOrWhiteSpace($hExcerpt)) { $lines += ('交接节选 : ' + $hExcerpt) }
+  }
+  if ($Req.handoffLastTurn) {
+    $lines += '交接要求 : 本轮是本会话最后一轮（下一单总线会自动换新会话）：请务必在答复最开头写「交接三样：做到哪 / 下一步 / 踩过哪些坑」，总线会原样带给新会话'
+  } elseif (-not $Req.autoHandoff) {
+    $lines += '交接提示 : 若本轮结束你估计上下文已到 40%–50%，请把答复开头写成「交接三样：做到哪 / 下一步 / 踩过哪些坑」，并在答复末尾单独一行写 handoff: due；总线下一单会自动换新会话并把这段带给新会话'
+  }
   $timeoutMin = 0
   try { if ($Req.timeoutMinutes) { $timeoutMin = [int]$Req.timeoutMinutes } } catch { $timeoutMin = 0 }
   if ($timeoutMin -ge 1) {
@@ -1781,6 +2378,11 @@ function New-EnvelopeText {
     } else {
       $lines += ('时限     : 本轮 ' + $timeoutMin + ' 分钟（超时会被强制收尾，请边做边落盘）')
     }
+  }
+  $cpMin = 0
+  try { if ($Req.checkpointMinutes) { $cpMin = [int]$Req.checkpointMinutes } } catch { $cpMin = 0 }
+  if ($cpMin -ge 1) {
+    $lines += ('阶段交卷 : 约第 ' + $cpMin + ' 分钟先交一版——把已确认成果先落盘并标清当前版本/未决项，用 progress -Status stage 报一次「阶段交付」（≠最终完成），然后继续做完；最终仍以最后答复为准。总线会自动记录写域内最近落盘产物')
   }
   if ($Req.readOnly)   { $lines += '写权限   : 【只读任务】禁止修改、创建或删除任何业务文件（已启用技术限制/事后审计核验）' }
   elseif ($Req.writeScope) { $lines += ('允许写域 : ' + [string]$Req.writeScope + '（严禁越界修改范围外文件，事后自动核验越界写操作）') }
@@ -1819,7 +2421,8 @@ function New-EnvelopeText {
     ('可再派   : ' + $redispatch),
     ('转发命令 : ' + $cmdForward),
     ('异议命令 : ' + $cmdObject),
-    ('进度自报 : ... agentmsg.ps1 progress -Id ' + [string]$Req.id + ' -Status working|waiting|blocked|done [-Comment "一句话"]（开工/等待/阻塞/交付各报一次）'),
+    ('进度自报 : ... agentmsg.ps1 progress -Id ' + [string]$Req.id + ' -Status working|waiting|blocked|stage|done [-Comment "一句话"]（开工/等待/阻塞/阶段交付/最终交付各报一次；stage=阶段交付≠最终完成）'),
+    '回执要求 : 收口时总线会按写域最终落盘文件自动生成 receipt.json（大小/SHA256/记录数）；正文里的数字必须与落盘文件一致。如你另写 receipt.json，请在答复里单独写一行 receipt: <路径>，总线会与磁盘对照',
     '回复方式 : 直接把结果作为本次会话的最后一条答复返回（回信须标明【池】与产出路径；不要再单独发一条消息）',
     '══════════════════════════════════════════════════════════════════════════════════════════════'
   )

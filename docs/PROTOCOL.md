@@ -1,8 +1,8 @@
-# AGENT-BUS v2.5.0 协议说明
+# AGENT-BUS v2.7.0 协议说明
 
 > AGENT-BUS 是 Windows 本机的多 Agent 消息总线。DSH、Claude Code、Codex 三方通过统一入口 `agentmsg.ps1` 互派任务、打回返工、提出异议、补充要求和查询结果；总线按会话串行分派，并留存全链路溯源与回执。
 >
-> 本文描述 v2.5.0 的对外协议。若本文与发布包引擎的实际校验不一致，以引擎的校验结果为准。
+> 本文描述 v2.7.0 的对外协议。若本文与发布包引擎的实际校验不一致，以引擎的校验结果为准。
 
 ## 1. 基本模型
 
@@ -58,7 +58,11 @@ agentmsg.ps1 send -From claude -To codex -Action amend -Parent <原任务 msgId>
 | `链路` | 已流经的 Agent 顺序，用于防回环 |
 | `任务标签` | 可选；同一任务跨轮、跨天复用时保持一致 |
 | `会话键` | 可选；本条落到哪个执行会话 |
+| `会话批次` | 本任务同会话第 N 批；附 40%–50% 交接阈值与自动换新说明（见 §7） |
+| `交接提示` / `交接要求` | 普通轮提示阈值；最后一轮明确要求答复开头写「交接三样：做到哪 / 下一步 / 踩过哪些坑」 |
+| `会话交接` / `交接节选` | 自动换新会话时给出原因，并带上一会话最后答复节选（优先「交接三样」）供衔接 |
 | `时限` | 可选；本轮预算及要求收尾交卷的时间点 |
+| `阶段交卷` | 可选；`-CheckpointMinutes` 设定的中途先交一版时间点 |
 | `写权限` / `允许写域` | 只读声明，或允许改动的子目录 |
 | `主导提示` | 可选；`task` 发件人与登记主导不一致时提示，只警告不拦单 |
 | `盲判模式` / `输入哈希` / `禁止读取` | `-Blind` 的只读、输入文件哈希与禁读清单（见 §12） |
@@ -66,7 +70,7 @@ agentmsg.ps1 send -From claude -To codex -Action amend -Parent <原任务 msgId>
 | `合并投递` | 本条已并入 N 条排队中的同链补丁（见 §9） |
 | `可再派` / `转发命令` / `异议命令` / `进度自报` / `回复方式` | 链路预算提示、可直接复用的命令，以及“把结果作为最后一条答复返回”的要求 |
 
-消息入队时，总线在 `queue/inbox/<msgId>.json` 记录元数据，主要包括：`id`、`from`、`to`、`action`、`root`、`parent`、`depth`、`maxDepth`、`hop`、`cwd`、`taskTag`、`taskScope`、`writeScope`、`readOnly`、`blind`、`blindInputs`、`denyPaths`、`timeoutMinutes`、`session`、`status`。信封文本由这些元数据在投递时渲染，原始正文保存在 `body`。
+消息入队时，总线在 `queue/inbox/<msgId>.json` 记录元数据，主要包括：`id`、`from`、`to`、`action`、`root`、`parent`、`depth`、`maxDepth`、`hop`、`cwd`、`taskTag`、`taskScope`、`writeScope`、`readOnly`、`blind`、`blindInputs`、`denyPaths`、`timeoutMinutes`、`checkpointMinutes`、`session`、`status`。信封文本由这些元数据在投递时渲染，原始正文保存在 `body`。
 
 消息编号、`root`、`parent` 只允许字母、数字、下划线和短横线，长度 1–128，且必须以字母或数字开头；包含 `..`、路径分隔符或绝对路径的标识一律拒单。
 
@@ -123,14 +127,17 @@ blockers: <未完成/阻塞项；无写“无”>
 
 `files` 的元素也可以是纯路径字符串；`hashes` 放输入或其他文件的哈希。解析方优先读 `receipt.json`，读取或解析失败时回退文本回执；字段约定可用 JSON Schema 校验。
 
+**自动回执与收口核验（v2.6.0 起）**：总线在收口时按写域内本轮落盘的最终文件自动生成 `state/receipts/<msgId>.json`（路径、大小、SHA256、修改时间、记录数）；outbox 终态带 `receiptPath` 与 `receipt` 摘要。`agentmsg.ps1 result` 默认附 `receiptCheck` 做浅核验（存在性 / 大小 / 时间 / 记录数），加 `-VerifyFiles` 重算 SHA256 与记录数；答复里 `receipt: <路径>` 声明的回执同场对照。任何不一致固定提示「回执与产物不一致，请以最终文件为准」；旧消息记 `verdict=no_receipt`，不补造。
+
 ## 7. 会话与 TaskTag
 
 - 会话键：`<发件人>-><收件人>@<规范化目录>#<taskScope>`。`taskScope` 优先取 `-TaskTag`，没有则取消息链的 `root`。
 - 同一 `-TaskTag` 跨轮、跨天都落到同一任务身份，续派时复用原会话；不同任务绝不共用会话。`-NewSession` 强制新开，`-NewRoot` 阻止自动继承父消息、用于另起新链。
 - `rework` / `objection` / `followup` / `amend` 共享父消息的 root 与 depth，因此通常落在同一会话，除非显式换 `TaskTag` 或 `-NewSession`。
-- 账本 `state/sessions.json` 记录每个任务挂的 sessionId、已跑批次与更新时间；`agentmsg.ps1 sessions [-For <agent>] [-TaskTag "<标签>"]` 可查。
-- 复用会话连续执行到 3 批时，返回里会带 `sessionHealthWarning`；上下文到 65%–70% 应主动用 `-NewSession` 交接。换会话前留下三样：**做到哪、下一步、踩过哪些坑**。
-- 与人类负责人直接对话的执行方，是否换会话由人类负责人决定；其他执行方按任务自动隔离。
+- 账本 `state/sessions.json` 记录每个任务挂的 sessionId、已跑批次、更新时间、`lastReplyExcerpt`、`handoffDue`、`handoffFrom`；`agentmsg.ps1 sessions [-For <agent>] [-TaskTag "<标签>"]` 可查，每行带 `autoNewOnNext`、`handoffDue`。
+- **交接阈值 40%–50%，总线自动换新（v2.7.0）**：同一任务同一会话最多连做 2 批（`bus.config.json` 的 `session.warnTurns` / `session.autoNewTurns`，默认 2；`autoNewTurns=0` 关闭自动换新，退回只提醒 `-NewSession`）。达到 2 批后返回 `sessionHealthWarning`；再派下一单时**总线自动开新会话**，并把上一会话最后答复节选（`lastReplyExcerpt`，优先从「交接三样」起截取）写进新信封的「交接节选」，派单方无需手动 `-NewSession`。
+- 信封写明「会话批次：本任务同会话第 N 批」与 40%–50% 阈值；最后一轮明确要求答复开头写「交接三样：做到哪 / 下一步 / 踩过哪些坑」。被派单方自估已到阈值时，可在答复末尾单独一行写 `handoff: due`，总线下一单即换新会话。
+- `amend` 增量补丁不自动换新（需要同一会话上下文做局部修订）。与人类负责人直接对话的执行方，是否换会话由人类负责人决定；其他执行方按任务自动隔离。
 
 ## 8. 进度自报
 
@@ -148,11 +155,14 @@ agentmsg.ps1 progress -Id <msgId> -Status done -Comment "本轮交付完成"
 | `working` | 还在执行 |
 | `waiting` | 等人回答、授权或拍板 |
 | `blocked` | 工具失败、等外部文件或需要拆分 |
+| `stage` | **阶段交付**（v2.6.0）：先把已确认成果落盘一版、还会继续做；不是最终完成 |
 | `done` | 本轮交付完成（最终仍以进程结束为准） |
 
 原因码：`approval`（要授权）、`answer`（要回答）、`decision`（要拍板）、`tool`（工具失败）、`external`（等外部）、`split`（要拆分）、`other`。
 
 约束：只有 `running` 的消息能报；同一消息 60 秒最多 1 条，单任务最多 50 条；`Comment` 最多 200 字并自动去换行；身份按环境变量或 `-Id + -From + 收件人` 核对，冒用拒单；记录落 `state/progress/<msgId>.jsonl`，不写 ledger、不进队列。
+
+**运行中实时快照（v2.6.0 起）**：不只手报。执行器运行期间，总线约每 2 秒把执行器遥测镜像到 outbox（`status=running` 快照，含 `sessionId`、`phase`、`lastActivityAt`、`lastSummary`、`lastProgress`、`recentArtifacts`、`checkpoint`、心跳），并用 `watch -Id <msgId>`、`result -Id <msgId> -Brief` 查看；即使一次 `progress` 都没报，也能看到执行器心跳、最后工具或撰写摘要与写域内新落盘文件。
 
 ## 9. 排队与合并
 
@@ -164,6 +174,7 @@ agentmsg.ps1 progress -Id <msgId> -Status done -Comment "本轮交付完成"
 ## 10. 单轮时限与超时抢救
 
 - 时限是**单轮**的，不是整个任务的。`-TimeoutMinutes` 取 1–240；不写时按收件方默认：DSH 30 分钟，Claude Code / Codex 90 分钟。时限会写进信封。
+- **阶段交卷（v2.6.0）**：`-CheckpointMinutes` 不写=自动（`task` / `rework` 且时限 ≥10 分钟时取时限 1/4，夹 5–30 分钟）；`0` 显式关闭；正整数必须早于收尾窗口起点。到点时要求执行方先把已确认成果落盘并用 `progress -Status stage` 报一次「阶段交付」，再继续做完。当前 Codex 会在到点收到中途提醒；Claude / DSH 以信封约定为主，总线自动扫描写域内新落盘产物。
 - **收尾窗口**：预算的 10%，最少 60 秒、最多 10 分钟。到达“预算 − 窗口”时，总线向支持收尾机制的执行端（当前为 Codex）投递“立即收尾交卷”：把已完成内容落盘、给出结论、结束本轮。不支持该机制的端没有收尾提醒，仍按各自的硬截止处理，但同样享有下条的抢救与会话保留；收尾指令投递失败不阻断执行，只记录在审计里。
 - **硬截止抢救**：到点后不再丢弃半成品。已收到的答复正文、改动文件清单与用量一并落盘：有正文记 `status=partial`；正文为空记 `status=error` 且 `failedPhase=timeout`。
 - **会话保留**：只要拿到 sessionId，`done`、`partial`、`error+timeout` 都会记入账本；续派同一 `TaskTag` 会恢复原会话接着干，而不是从零重做。去重锁仍然保留，原样重发会被拦住。
@@ -200,8 +211,9 @@ agentmsg.ps1 send -From claude -To codex -Cwd C:\work\codex -Pool "<池名>" -Ta
 | `agentmsg.ps1 trace -Id <msgId或rootId>` | 查看整棵调用链：每条的收发方、动作、状态、depth、返工轮次、原生日志路径、改动文件，以及被合并的补丁并进了哪一单。排查“谁派给谁、卡在哪、有没有回环”先用它 |
 | `agentmsg.ps1 audit -Days 7 -OutDir <目录>` | 生成最近 N 天的协作审计摘要（Markdown）：消息表、动作与状态、耗时、改动文件、会话健康、失败单与越界写。用于周审、交接与留档 |
 | `agentmsg.ps1 doctor` | 全链路体检：守护进程与自启、三方执行通道、会话健康、日志占用、失败队列、核心状态完整性。`overall` 为 `OK` / `WARN` / `ERROR`；`WARN` 通常不影响派单，`ERROR` 应先修复再继续 |
+| `agentmsg.ps1 watch -Id <msgId>` | 运行中实时快照：会话、阶段、最近活动、最后工具或进度摘要、已落盘产物、阶段交卷状态；`result -Id <msgId> -Brief` 与 `status -Brief` 给一行白话摘要 |
 
-配套命令：`status` 看心跳与队列；`wait -Id` / `result -Id` 取结果；`sessions` 看会话账本；`version` 看总线版本；`pause` / `resume` 暂停与恢复派单。
+配套命令：`status` 看心跳与队列；`wait -Id` / `result -Id` 取结果（`result` 自动附 `receiptCheck`，`-VerifyFiles` 深核验）；`sessions` 看会话账本（含 `autoNewOnNext`、`handoffDue`）；`version` 看总线版本；`pause` / `resume` 暂停与恢复派单。
 
 ## 14. 协作约定
 
