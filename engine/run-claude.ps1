@@ -108,8 +108,12 @@ function Process-TranscriptAndAudit([string]$file, [datetime]$sinceTime) {
   $touched = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
   $bashCount = 0
   $modelSeen = $null
+  $rateLimitHits = 0
+  $rateLimitKind = $null
+  $rateLimitDetail = $null
+  $rateLimitLastAt = $null
   if (-not $file -or -not (Test-Path -LiteralPath $file)) {
-    return [ordered]@{ touchedFiles = @(); bashCount = 0; model = $null }
+    return [ordered]@{ touchedFiles = @(); bashCount = 0; model = $null; rateLimited = $false; rateLimitHits = 0; rateLimitKind = $null; rateLimitDetail = $null; rateLimitLastAt = $null }
   }
   try {
     $fi = Get-Item -LiteralPath $file
@@ -151,6 +155,7 @@ function Process-TranscriptAndAudit([string]$file, [datetime]$sinceTime) {
       # 2. 提取本轮改动文件与模型名（统一转 UTC 比较时间窗 >= sinceTimeUtc - 5s，避免 PS 7 下 UTC DateTime 与 Local DateTime 直接比 Ticks 差 8 小时）
       $inWindow = $true
       $tsProp = $obj.PSObject.Properties['timestamp']
+      $lineUtc = $null
       if ($tsProp -and $tsProp.Value) {
         try {
           $lineUtc = ConvertFrom-TranscriptTimestamp $tsProp.Value
@@ -159,6 +164,31 @@ function Process-TranscriptAndAudit([string]$file, [datetime]$sinceTime) {
       } else {
         # 没有时间戳就无法证明属于本轮：宁可少算（后续标 unverified），也不要把旧改动算成越界
         $inWindow = $false
+      }
+      if ($inWindow) {
+        # v2.9.0：从原生 transcript 识别 429 / rate_limit / overloaded 错误事件（零代理）
+        $isApiErr = $false
+        $errProp = $obj.PSObject.Properties['isApiErrorMessage']
+        if ($errProp -and [bool]$errProp.Value) { $isApiErr = $true }
+        $errField = if ($obj.PSObject.Properties['error'] -and $obj.error) { [string]$obj.error } else { '' }
+        $subtypeField = if ($obj.PSObject.Properties['subtype'] -and $obj.subtype) { [string]$obj.subtype } else { '' }
+        if ($isApiErr -or ($errField -match '(?i)\b429\b|rate[\s_-]?limit|too many requests|overloaded|\b529\b') -or ($subtypeField -match '(?i)api_error|rate_limit|retry')) {
+          $probeTxt = $errField
+          if ([string]::IsNullOrWhiteSpace($probeTxt) -and $obj.message -and $obj.message.content) {
+            if ($obj.message.content -is [string]) { $probeTxt = [string]$obj.message.content }
+            else {
+              $probeTxt = (@($obj.message.content | ForEach-Object { if ($_ -and $_.text) { [string]$_.text } }) -join ' ')
+            }
+          }
+          if ($probeTxt -match '(?i)\b429\b|rate[\s_-]?limit|too many requests|overloaded_error|\b529\b') {
+            $rateLimitHits++
+            $rateLimitKind = if ($probeTxt -match '(?i)\b529\b|overloaded') { 'overloaded_529' } else { 'http_429' }
+            $dClean = ($probeTxt -replace '\s+', ' ').Trim()
+            if ($dClean.Length -gt 180) { $dClean = $dClean.Substring(0, 180) + '…' }
+            $rateLimitDetail = $dClean
+            if ($lineUtc) { $rateLimitLastAt = $lineUtc.ToLocalTime().ToString('o') }
+          }
+        }
       }
       if ($inWindow -and $obj.message) {
         if ($obj.message.model) { $modelSeen = [string]$obj.message.model }
@@ -193,17 +223,22 @@ function Process-TranscriptAndAudit([string]$file, [datetime]$sinceTime) {
   }
 
   return [ordered]@{
-    touchedFiles = @($touched)
-    bashCount    = $bashCount
-    model        = $modelSeen
+    touchedFiles    = @($touched)
+    bashCount       = $bashCount
+    model           = $modelSeen
+    rateLimited     = ($rateLimitHits -gt 0)
+    rateLimitHits   = $rateLimitHits
+    rateLimitKind   = $rateLimitKind
+    rateLimitDetail = $rateLimitDetail
+    rateLimitLastAt = $rateLimitLastAt
   }
 }
 
-# v2.6.0：运行中轻量读取 transcript 末尾，给总线 running 快照提供“最近活动时间 + 最后一条工具/进度摘要”。
+# v2.6.0 / v2.8.0：运行中轻量读取 transcript 末尾，给总线 running 快照提供“最近活动时间 + 最后一条工具/进度摘要 + 活动类型(activityKind)”。
 # 只读最后 256KB、只解析最近 200 条 JSON 行；任何异常都吞掉，绝不影响主流程。
 function Get-ClaudeLiveActivity {
   param([string]$file)
-  $out = [ordered]@{ lastActivityAt = $null; lastSummary = $null; tailEvents = 0 }
+  $out = [ordered]@{ lastActivityAt = $null; lastSummary = $null; activityKind = 'awaiting_model'; tailEvents = 0 }
   if ([string]::IsNullOrWhiteSpace($file) -or (-not (Test-Path -LiteralPath $file -PathType Leaf))) { return $out }
   $fs = $null
   try {
@@ -225,14 +260,50 @@ function Get-ClaudeLiveActivity {
     $lines = @($txt -split "`n")
     if (($take -lt $len) -and ($lines.Count -gt 0)) { $lines = @($lines | Select-Object -Skip 1) }
 
-    $summary = $null
-    $count = 0
-    for ($i = $lines.Count - 1; $i -ge 0 -and $count -lt 200; $i--) {
-      $line = ([string]$lines[$i]).Trim()
+    # 先按正序扫最近 200 条 JSON 行，准确判断是否有未返回的 tool_use（tool_running）还是已交回模型（awaiting_model）
+    $parsed = @()
+    $startIdx = [math]::Max(0, $lines.Count - 200)
+    $pendingTools = New-Object System.Collections.Generic.HashSet[string]
+    $lastRole = ''
+    $lastPartType = ''
+    for ($j = $startIdx; $j -lt $lines.Count; $j++) {
+      $line = ([string]$lines[$j]).Trim()
       if (-not $line.StartsWith('{')) { continue }
-      $count++
       $obj = $null
       try { $obj = $line | ConvertFrom-Json } catch { continue }
+      if (-not $obj -or [string]$obj.type -eq 'api-request-blob') { continue }
+      $parsed += $obj
+      if ($obj.message) {
+        if ($obj.message.role) { $lastRole = [string]$obj.message.role }
+        $cList = $obj.message.content
+        if ($cList -and ($cList -isnot [string])) {
+          foreach ($part in @($cList)) {
+            if (-not $part) { continue }
+            $pt = [string]$part.type
+            $lastPartType = $pt
+            if ($pt -eq 'tool_use' -and $part.id) {
+              [void]$pendingTools.Add([string]$part.id)
+            } elseif ($pt -eq 'tool_result' -and $part.tool_use_id) {
+              [void]$pendingTools.Remove([string]$part.tool_use_id)
+            }
+          }
+        }
+      }
+    }
+    if ($pendingTools.Count -gt 0) {
+      $out.activityKind = 'tool_running'
+    } elseif ($lastPartType -eq 'tool_result' -or $lastRole -eq 'user') {
+      $out.activityKind = 'awaiting_model'
+    } elseif ($lastPartType -eq 'text') {
+      $out.activityKind = 'writing_reply'
+    } else {
+      $out.activityKind = 'awaiting_model'
+    }
+
+    $summary = $null
+    $count = $parsed.Count
+    for ($i = $parsed.Count - 1; $i -ge 0; $i--) {
+      $obj = $parsed[$i]
       if (-not $obj -or -not $obj.message) { continue }
       $content = $obj.message.content
       if ($content -and ($content -isnot [string])) {
@@ -433,9 +504,11 @@ try {
         if (-not $transcriptPath) { $transcriptPath = Find-ClaudeTranscript ([string]$task.sessionId) }
         if ($transcriptPath) { $act = Get-ClaudeLiveActivity -file $transcriptPath }
       } catch { }
+      $actKind = 'awaiting_model'
       if ($act) {
         if ($act.lastActivityAt) { $lastActivity = [string]$act.lastActivityAt }
         if ($act.lastSummary) { $lastSummary = [string]$act.lastSummary }
+        if ($act.activityKind) { $actKind = [string]$act.activityKind }
       }
       $writeOk = $true
       try {
@@ -444,9 +517,10 @@ try {
           reply = $null; error = $null; mode = $task.mode; source = $task.source
           cwd = $task.cwd; startedAt = $startedAt; finishedAt = $null
           nativeLogPath = $transcriptPath; lastActivityAt = $lastActivity; lastSummary = $lastSummary
+          activityKind = $actKind
           heartbeatAt = $now.ToString('o')
           activity = [ordered]@{
-            phase = 'working'; lastActivityAt = $lastActivity; lastSummary = $lastSummary
+            phase = 'working'; activityKind = $actKind; lastActivityAt = $lastActivity; lastSummary = $lastSummary
             eventsSeen = $(if ($act) { [int]$act.tailEvents } else { 0 })
           }
         })
@@ -527,9 +601,33 @@ if ($result) {
   }
 }
 
-# ---- 定位原生 transcript，安全修正 entrypoint 并提取改动文件清单 ----
+# ---- 定位原生 transcript，安全修正 entrypoint 并提取改动文件与限流信号 ----
 $transcriptPath = Find-ClaudeTranscript ([string]$task.sessionId)
 $txAudit = Process-TranscriptAndAudit -file $transcriptPath -sinceTime $startTimeObj
+
+$rlHit = [bool]$txAudit.rateLimited
+$rlHits = [int]$txAudit.rateLimitHits
+$rlKind = $txAudit.rateLimitKind
+$rlDetail = $txAudit.rateLimitDetail
+$rlLastAt = $txAudit.rateLimitLastAt
+$stderrProbe = ''
+try {
+  if (Test-Path -LiteralPath $stderrFile) {
+    $sLines = [System.IO.File]::ReadAllLines($stderrFile, [System.Text.Encoding]::UTF8)
+    $sStart = [math]::Max(0, $sLines.Count - 40)
+    $sSlice = @()
+    for ($sk = $sStart; $sk -lt $sLines.Count; $sk++) { $sSlice += $sLines[$sk] }
+    $stderrProbe = ($sSlice -join ' ')
+  }
+} catch { }
+$combinedErrProbe = (($errorMsg + ' ' + $stderrProbe) -replace '\s+', ' ').Trim()
+if ((-not $rlHit) -and ($combinedErrProbe -match '(?i)\b429\b|rate[\s_-]?limit|too many requests|overloaded_error|\b529\b')) {
+  $rlHit = $true
+  $rlHits = 1
+  $rlKind = if ($combinedErrProbe -match '(?i)\b529\b|overloaded') { 'overloaded_529' } else { 'http_429' }
+  $rlDetail = if ($combinedErrProbe.Length -gt 180) { $combinedErrProbe.Substring(0, 180) + '…' } else { $combinedErrProbe }
+  $rlLastAt = $finishedAt
+}
 
 $modelResolved = $txAudit.model
 if (-not $modelResolved -and $result -and $result.modelUsage) {
@@ -537,16 +635,22 @@ if (-not $modelResolved -and $result -and $result.modelUsage) {
   if ($firstM) { $modelResolved = [string]$firstM.Name }
 }
 $auditBlock = [ordered]@{
-  deliveryId      = $Id
-  model           = $modelResolved
-  costUsd         = $costUsd
-  durationMs      = $durationMs
-  numTurns        = $numTurns
-  usage           = $usageObj
-  bashCount       = $txAudit.bashCount
-  touchedFiles    = $txAudit.touchedFiles
-  readOnly        = $isReadOnly
-  disallowedTools = $disallowedTools
+  deliveryId       = $Id
+  model            = $modelResolved
+  costUsd          = $costUsd
+  durationMs       = $durationMs
+  numTurns         = $numTurns
+  usage            = $usageObj
+  bashCount        = $txAudit.bashCount
+  touchedFiles     = $txAudit.touchedFiles
+  readOnly         = $isReadOnly
+  disallowedTools  = $disallowedTools
+  rateLimited      = $rlHit
+  rateLimitHits    = $rlHits
+  rateLimitRetries = 0
+  rateLimitKind    = $rlKind
+  rateLimitDetail  = $rlDetail
+  rateLimitLastAt  = $rlLastAt
 }
 
 Write-Outbox ([ordered]@{

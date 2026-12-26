@@ -22,8 +22,8 @@ Windows 10/11 · PowerShell 5.1+ · MIT · 零外部依赖
 大多数框架要求你起一个服务、装一套协议 SDK、或者换一个运行时。这个反过来：
 
 - **没有服务端**：一个 PowerShell 脚本 + 一个文件夹。没有端口在监听，卸载 = 删掉一个计划任务。
-- **有闭环，不只是转发**：返工（最多 2 轮）、带证据的异议、增量补丁、超时抢救成 `partial`、全链路 `trace`——谁把活派给了谁、原生日志在哪，都能查。
-- **按"能长期跑"设计**：守护进程 + 心跳 + 每 5 分钟看门狗 + `doctor` 体检 + 会话账本，重启不丢。
+- **有闭环，不只是转发**：返工（最多 2 轮）、带证据的异议、按文件定向增量补丁（`-ForFile`）、共享文件防覆盖乐观锁（`-BaseFiles`）、运行中主动引导（`steer`）、失败队列熔断、超时抢救成 `partial`、全链路 `trace`——谁把活派给了谁、原生日志在哪，都能查。
+- **按"能长期跑"设计**：守护进程 + 心跳 + 每 5 分钟看门狗 + `doctor` 体检（含配置预检与 `-Bundle` 去敏诊断包）+ 零代理原生日志成本/缓存/429 精算 + 自动会话交接账本，重启不丢。
 
 ## 30 秒装好
 
@@ -56,12 +56,14 @@ $bus = "$env:USERPROFILE\.agent-bus\bin\agentmsg.ps1"
 
 | 命令 | 作用 |
 |---|---|
-| `send` | 派任务（`-Action task/rework/objection/followup/amend`） |
-| `result` / `wait` | 读回执，或阻塞等到回执 |
-| `status` | 队列深度、守护健康、最近消息 |
-| `trace -Id <msg>` | 整棵调用树 + 各端原生日志路径 |
-| `audit -Days 7` | 导出 Markdown 审计报告 |
-| `doctor` | 一键体检；`overall: OK` 即全绿 |
+| `send` | 派任务（`-Action task/rework/objection/followup/amend`，支持 `-BaseFiles`、`-ForFile`、`-MemoryFile`） |
+| `result` / `wait` / `watch` | 读回执（`-VerifyFiles` / `-Brief`）、阻塞等回执，或持续盯运行快照与停滞四态诊断 |
+| `steer` | 向运行中的 Codex 轮次注入中途引导（Claude/DSH 可加 `-FallbackAmend` 自动转为排队补丁） |
+| `queue` | 查看、暂停、放行（`-Discard`）或撤回同会话排队消息 |
+| `status` | 队列深度、守护健康、最近消息（`-Brief`） |
+| `trace` | 整棵调用树（`-Id <msg>`）或按产物文件反查历次产出归属（`-File <path>`） |
+| `audit -Days 7` | 导出 Markdown 审计报告（含按 `TaskTag` 成本/缓存分摊、429 限流明细） |
+| `doctor` | 一键体检与 `bus.config.json` 合法性预检（`-Bundle` 一键打包去敏诊断 zip） |
 | `pause` / `resume` | 暂停/恢复派单，不杀守护 |
 
 ## 前置条件

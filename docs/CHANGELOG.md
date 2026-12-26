@@ -4,6 +4,30 @@
 
 格式：`版本 — 一句话结论`，下面列用户能感知的变化。
 
+## v2.9.1 — 收口 `-ForFile` 写域回显与硬口径记忆自动继承
+
+相对 v2.9.0，用户能感知的变化：
+
+- **`send` 返回摘要补齐 `writeScope`**：`send -NoWait` 及 `send -ForFile` 的返回 JSON 同步包含 `writeScope` 字段，与 `-DryRun` 及 outbox 保持一致。
+- **`-ForFile` 自动继承原任务硬口径记忆**：使用 `send -ForFile` 且未显式传 `-MemoryFile`、未加 `-NoInheritMemory` 时，自动沿来源单及同链祖先向上查找原任务挂载的 `-MemoryFile` 并重读最新版注入信封（跨自动换新会话也不丢硬红线）；显式 `-MemoryFile` 优先覆盖；原文件缺失或超限时只返回 `memoryFileInheritWarning`，不阻断发单。`trace -File` 同步暴露 `memoryFile` / `memoryFileSourceMsgId`。
+- **修复**：修复 PowerShell 5.1 下 `-DryRun` 预演与信封字数统计在字典对象上的字段读取；使用 `AGENT_BUS_HOME` 独立沙箱目录时不再尝试唤醒本机全局计划任务。
+
+## v2.9.0 — 共享文件防覆盖、按文件定向补丁、零代理成本与 429 精算、配置预检与双层记忆
+
+- **共享文件乐观锁（`-BaseFiles` / `-OnBaseDrift`）**：派单记录文件 SHA256，开工前二次核验；默认 `warn` 在信封醒目告警要求重读磁盘最新版（`inputDrifted=true`），`block` 直接中止（`failedPhase=base_drift`）并联动暂停同会话后续排队。
+- **按产物文件定向补丁（`send -ForFile` / `trace -File`）**：优先按 `state/receipts/*.json`（兜底 outbox `touchedFiles`）反查最新产出会话，默认走 `amend` 并自动回填 `Parent / To / Cwd / TaskTag / WriteScope` 且自动挂入 `-BaseFiles`；跨目录同名命中多条直接报错列候选、绝不猜错。
+- **零代理原生日志成本、缓存命中率与 429 限流精算**：直接解析 Claude / Codex 原生日志与协议事件，统一缓存读/写与命中率口径；Codex 续聊按本轮增量（`turn_delta`）记账避免跨单重复统计；捕获中途 `willRetry` 与终态 429/529 限流；Codex 原生无美元金额不伪造，支持 `bus.config.json` 可选 `pricing.<model>` 单价表另算 `estimatedCostUsd`。`audit` 新增按 `TaskTag` 成本与缓存分摊、`task` vs `amend` 缓存对照和 429 限流明细。
+- **`bus.config.json` 合法性预检**：`doctor` 新增 `config` 节点，校验 JSON 完整性、未知键（防拼错键名静默回退）、严格布尔值、阈值冲突、目录存在性与两池防撞目录。
+- **轻量双层项目记忆（`-MemoryFile`）**：显式挂载必守硬口径小抄（默认 UTF-8 ≤ 1024 字节，超限拒单提示拆进按需查阅的长期笔记；绝不隐式扫目录），新增 `examples/project-memory-*.sample.md` 模板。
+
+## v2.8.0 — 失败队列熔断、运行中引导 `steer`、停滞四态诊断、乒乓熔断与去敏诊断包
+
+- **失败/越界自动暂停同会话排队 + `queue` 管理命令**：某轮以 `error` 或写域越界收口且 `queue/inbox` 仍有同会话后续排队时，自动暂停该会话防连环翻车；新增 `queue list|pause|resume|recall`（`-Discard` 同步清队，撤回单归档 `status=recalled`），`doctor` 新增 `pausedQueues`。
+- **运行中主动引导 `steer`**：`steer -Id <runningMsgId> -Body "..." [-FallbackAmend]`，Codex 约 2 秒内经 `turn/steer` 注入当前轮次；Claude / DSH 原生不支持，不加参数诚实拒绝，加 `-FallbackAmend` 自动转为排队 `amend`。
+- **停滞四态细分 + 需人拍板立即收口**：运行中静默超过 `monitor.stallThresholdSeconds`（默认 90 秒）时细分为 `normal` / `tool_running` / `awaiting_model` / `silent_alive`；信封新增「需人拍板」规范，遇需人类决策/授权先报 `progress -Status waiting` 并立刻结束本轮把待决项置顶。
+- **定向乒乓熔断**：同一 `root` 下同一对 Agent 5 分钟内满 4 条预警、满 6 条直接熔断拦截（可在 `bus.config.json` 的 `guard.*` 调整）。
+- **`doctor -Bundle` 一键去敏诊断包**：导出 `doctor-bundle-YYYYMMDD-HHmmss.zip`，自动剔除任务正文、回复与交接节选并对凭据脱敏。
+
 ## v2.7.0 — 自动会话交接 + 收口可信度 + 长任务可见性
 
 相对 v2.5.0，用户能感知的变化：

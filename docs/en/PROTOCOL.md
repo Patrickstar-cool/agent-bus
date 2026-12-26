@@ -1,15 +1,15 @@
-# AGENT-BUS v2.7.0 Protocol Specification
+# AGENT-BUS v2.9.1 Protocol Specification
 
-> AGENT-BUS is a multi-agent message bus that runs locally on Windows. Three parties — DSH, Claude Code and Codex — use the single entry point `agentmsg.ps1` to dispatch tasks to each other, send work back for rework, raise objections, add requirements and query results; the bus dispatches serially per session and keeps full-chain tracing and receipts.
+> AGENT-BUS is a multi-agent message bus that runs locally on Windows. Three parties — DSH, Claude Code and Codex — use the single entry point `agentmsg.ps1` to dispatch tasks to each other, send work back for rework, raise objections, steer running turns, add requirements and query results; the bus dispatches serially per session and keeps full-chain tracing and receipts.
 >
-> This document describes the public protocol of v2.7.0. If this document disagrees with what the engine in the release package actually validates, the engine's validation prevails.
+> This document describes the public protocol of v2.9.1. If this document disagrees with what the engine in the release package actually validates, the engine's validation prevails.
 
 ## 1. Basic Model
 
 - **Single entry point**: all three parties call only `agentmsg.ps1`. Do not read or write the bus's queue, state or ledger directories directly, or you will break deduplication, sessions and tracing.
 - **Message flow**: the sender calls `send` → the message enters the pending-dispatch queue → the resident daemon dispatches serially per session → the target agent executes → the result is written to the outbox and the ledger. The sender retrieves the result with `wait` / `result`.
 - **One message, one ID**: `msgId` looks like `msg-YYYYMMDD-HHmmss-xxxxxx`; `root` identifies the whole task chain, and `parent` points to the immediate predecessor. The first message has no `parent`.
-- **Status**: a message moves from the queue (`queued`) into running (`running`), and ends as `done`, `partial` or `error`; merged patches have an additional terminal state, `merged` (see §9).
+- **Status**: a message moves from the queue (`queued`) into running (`running`), and ends as `done`, `partial` or `error`; merged patches have an additional terminal state, `merged` (see §9), and messages recalled while queued end as `recalled`.
 - **What the terminal states mean**: `done` means this round of execution has ended — it does not automatically mean acceptance passed; `partial` means the round was wrapped up at the time limit with half-finished work left behind; `error` means failure. Acceptance is judged on the artifact files, not on the wording of the receipt.
 
 **Target directory and first-line declaration**
@@ -68,9 +68,11 @@ The bus automatically prepends an **envelope** to the body, so what the recipien
 | `写权限` / `允许写域` (write permission / allowed write scope) | A read-only declaration, or the subdirectories that may be modified |
 | `主导提示` (lead hint) | Optional; warns when the `task` sender does not match the registered lead — warning only, never blocking |
 | `盲判模式` / `输入哈希` / `禁止读取` (blind mode / input hashes / do-not-read) | The read-only state, input file hashes and do-not-read list of `-Blind` (see §12) |
-| `增量补丁` / `补丁针对` / `回执要求` (incremental patch / patch target / receipt requirement) | The delta constraints and receipt requirements of `amend` |
+| `增量补丁` / `补丁针对` / `定向文件` / `回执要求` (incremental patch / patch target / targeted file / receipt requirement) | The delta constraints, `-ForFile` target file and receipt requirements of `amend` |
+| `基线文件` / `基线漂移` (base files / base drift) | `-BaseFiles` optimistic-lock verification passed, or a prominent pre-execution drift alert instructing the executor to re-read the latest file from disk |
+| `项目硬口径` (project hard rules) | Compact hard-rules cheat sheet (≤1024 bytes) explicitly attached via `-MemoryFile` or automatically inherited by `-ForFile` |
 | `合并投递` (merged delivery) | This message has merged N queued patches of the same chain (see §9) |
-| `可再派` / `转发命令` / `异议命令` / `进度自报` / `回复方式` (re-dispatchable / forward command / objection command / progress self-report / reply method) | Chain-budget hints, commands that can be reused directly, and the requirement to "return the result as the last reply" |
+| `可再派` / `转发命令` / `异议命令` / `进度自报` / `需人拍板` / `回复方式` (re-dispatchable / forward / objection / progress / needs-you / reply method) | Chain-budget hints, reusable commands, early-exit rule when human approval is needed, and the requirement to return the result as the last reply |
 
 When a message is enqueued, the bus records its metadata in `queue/inbox/<msgId>.json`, mainly: `id`, `from`, `to`, `action`, `root`, `parent`, `depth`, `maxDepth`, `hop`, `cwd`, `taskTag`, `taskScope`, `writeScope`, `readOnly`, `blind`, `blindInputs`, `denyPaths`, `timeoutMinutes`, `checkpointMinutes`, `session`, `status`. The envelope text is rendered from this metadata at delivery time, and the original body is stored in `body`.
 
@@ -92,6 +94,7 @@ Message IDs, `root` and `parent` accept only letters, digits, underscores and hy
 | Deduplication | Same sender, same recipient, same directory, same action, same body: a repeat delivery within 5 minutes is refused outright. Execution failures unlock the lock automatically; timeout terminal states do **not** clear the deduplication lock, which prevents an unchanged resend from running twice |
 | Rate limiting | A single agent may send at most 20 messages per hour |
 | Total per chain | A single `root` may hold at most 10 messages |
+| Directional ping-pong breaker | Within the same `root`, the same pair of agents (one-way or back-and-forth) triggers a warning at 4 messages and a hard block at 6 messages within 5 minutes (configurable via `guard.pingPong*`) |
 | Body length | A single body is capped at 120,000 characters |
 | Pause | After `pause` on the bus every `send` is refused; `resume` restores dispatching |
 
@@ -164,11 +167,16 @@ Reason codes: `approval` (needs authorization), `answer` (needs an answer), `dec
 
 Constraints: only messages in `running` may report; at most 1 report per message every 60 seconds, and at most 50 per task; `Comment` is capped at 200 characters and line breaks are stripped automatically; identity is checked against environment variables or `-Id` + `-From` + recipient, and impersonation is refused; records go to `state/progress/<msgId>.jsonl` and are neither written to the ledger nor put into the queue.
 
-**Live running snapshot (v2.6.0)**: not only self-reports. While an executor runs, the bus mirrors the executor's telemetry into the outbox about every 2 seconds (`status=running` snapshot with `sessionId`, `phase`, `lastActivityAt`, `lastSummary`, `lastProgress`, `recentArtifacts`, `checkpoint` and heartbeat); view it with `watch -Id <msgId>` or `result -Id <msgId> -Brief`. Even if the agent never reports `progress`, you still see the executor heartbeat, the last tool or writing summary, and files newly landed in the write scope.
+**Live running snapshot, 4-state stall diagnostics & mid-run steering (v2.6.0 / v2.8.0)**: not only self-reports. While an executor runs, the bus mirrors telemetry into the outbox about every 2 seconds (`status=running` snapshot with `sessionId`, `phase`, `lastActivityAt`, `lastSummary`, `lastProgress`, `recentArtifacts`, `checkpoint`, `stallReason`, `stallLabel`, `activityKind`, `steersCount` and heartbeat); view it with `watch -Id <msgId>` or `result -Id <msgId> -Brief`. Once silent past `monitor.stallThresholdSeconds` (default 90s), the bus classifies the run as `normal`, `tool_running`, `awaiting_model`, or `silent_alive`.
 
-## 9. Queueing and Merging
+**Needs-you early exit (v2.8.0)**: when human approval, decision, missing material, or login is required, report `progress -Status waiting -Reason decision|answer|approval|external`, then immediately end the round with the pending options/links at the very top of the reply instead of idling until the per-round time limit.
+
+**Mid-run steering `steer` (v2.8.0)**: `agentmsg.ps1 steer -Id <runningMsgId> -From <agent> (-Body "..." | -BodyFile <UTF8>) [-FallbackAmend]`. For Codex, guidance is delivered within ~2s via `state/steer/<msgId>/` and `turn/steer`; Claude/DSH honestly decline by default or fall back to a queued `amend` when `-FallbackAmend` is passed.
+
+## 9. Queueing, Merging & Failure Auto-Pause
 
 - The same `sessionKey` and the same "target agent + directory" are strictly serialized; concurrent resumes that would tear the context never happen. Different target agents may run in parallel.
+- **Failure / violation queue auto-pause (v2.8.0)**: if a round ends with `status=error` (including daemon recovery `interrupted` or `base_drift` abort) or `writeViolation=true` **and** queued follow-ups for the same `sessionKey` exist in `queue/inbox`, the bus pauses that session queue (`state/queue-pauses.json`) to prevent cascading failures; no sticky pause is left when the queue is empty. Manage queues with `agentmsg.ps1 queue list|pause|resume|recall` (`resume -Discard` also recalls queued items as `status=recalled`).
 - When a session frees up and the first message is about to be dispatched, the bus merges the `followup` / `amend` messages that are still queued, share the same `root` and sender and are within 5 minutes into that one body, up to 6 of them; merged messages are recorded as `status=merged`, `mergedInto=<root msgId>` and archived.
 - Bodies are concatenated in chronological order, each with an "addendum N (msg ID, original time)" separator; the envelope gains one extra `合并投递` line requiring "handle them together and reply only once".
 - Merging only happens at the instant of dispatch, and only messages still queued are merged; a message already dispatched is not merged back into a running turn — in that case use `amend` to deliver only the delta. The merge window and the message count are controlled by bus parameters; patches that would exceed the body limit are not merged and are dispatched separately unchanged.
@@ -189,7 +197,10 @@ Constraints: only messages in `running` may report; at most 1 report per message
 - Write tasks sent to Claude Code must carry `-WriteScope`; read-only tasks use `-ReadOnly`. Claude Code's read-only executor keeps only three tools — Read / Glob / Grep — and cannot run commands, write to disk, reach the network, use subagents or use any MCP.
 - Under `-ReadOnly`, Codex uses its native read-only sandbox; write tasks use writable-root restrictions. Isolation is not equally strong everywhere: executors without a native sandbox rely on entry-point validation and post-hoc auditing.
 - After execution, `touchedFiles` is verified: a write on a read-only order, or a write task writing outside `-WriteScope`, is flagged `writeViolation=true`. Bash redirection and executors that do not return a change list are recorded as `writeVerification=unverified` — neither wrongly passed as compliant nor directly judged as out of scope.
-- Concurrency red line: only one writer is allowed per file at any given moment. In cross-agent collaboration, use `-WriteScope` / `-ReadOnly` to draw clear boundaries; for shared files, agree on occupancy first.
+- Concurrency red line: only one writer is allowed per file at any given moment. In cross-agent collaboration, use `-WriteScope` / `-ReadOnly` to draw clear boundaries; protect shared files with `-BaseFiles`.
+- **Shared-file optimistic locking (v2.9.0)**: `send -BaseFiles "<file1>;<file2>" [-OnBaseDrift warn|block]` snapshots each file's SHA256 and size at send time and re-verifies before execution. `warn` (default) injects a prominent drift warning into the envelope requiring the executor to re-read the latest file from disk (`inputDrifted=true`); `block` aborts before launch (`status=error`, `failedPhase=base_drift`), releases the dedup lock, and pauses queued same-session follow-ups.
+- **File-targeted patching `-ForFile` (v2.9.0 / v2.9.1)**: `send -ForFile "<artifact>" [-NoInheritMemory]` looks up the latest producer in `state/receipts/*.json` (falling back to outbox `touchedFiles`), defaults to `-Action amend`, auto-fills `Parent / To / Cwd / TaskTag / WriteScope` (also returned in `send` summary JSON), attaches `-BaseFiles`, and automatically inherits the `-MemoryFile` hard-rules sheet from the source message or its same-chain ancestor (explicit `-MemoryFile` overrides; `-NoInheritMemory` opts out; missing/oversized files produce a non-blocking `memoryFileInheritWarning`). Ambiguous cross-directory basenames fail with a candidate list, and self-dispatch is refused.
+- **Lightweight two-tier project memory (v2.9.0)**: `send -MemoryFile "<rules.md>"` explicitly injects a compact hard-rules sheet (default UTF-8 ≤ 1024 bytes, configurable via `memory.maxHardBytes`; oversized files are rejected with a hint to split background/lessons into on-demand long-term notes; directories are never auto-scanned).
 
 ## 12. Blind Review `-Blind`
 
@@ -210,10 +221,11 @@ agentmsg.ps1 send -From claude -To codex -Cwd C:\work\codex -Pool "<pool name>" 
 
 | Command | Purpose |
 |---|---|
-| `agentmsg.ps1 trace -Id <msgId or rootId>` | View the whole call tree: the sender and recipient, action, status, depth, rework round, native log path and changed files of each message, plus which order the merged patches went into. Use it first to troubleshoot "who dispatched to whom, where it is stuck, and whether there is a loop" |
-| `agentmsg.ps1 audit -Days 7 -OutDir <directory>` | Generate a collaboration audit summary (Markdown) for the last N days: message table, actions and statuses, durations, changed files, session health, failed orders and out-of-scope writes. Used for weekly review, handover and archiving |
-| `agentmsg.ps1 doctor` | Full-chain health check: the daemon and autostart, the three execution channels, session health, log usage, the failure queue and core state integrity. `overall` is `OK` / `WARN` / `ERROR`; `WARN` usually does not affect dispatching, while `ERROR` should be fixed before continuing |
-| `agentmsg.ps1 watch -Id <msgId>` | Live running snapshot: session, phase, last activity, last tool or progress summary, files already on disk, stage hand-in state; `result -Id <msgId> -Brief` and `status -Brief` print a one-line plain summary |
+| `agentmsg.ps1 trace -Id <msgId or rootId> \| -File "<artifact>"` | View the full call tree (sender/recipient, action, status, native log paths, changed files, merge links), or look up an artifact's provenance, inherited memory source, and current disk hash |
+| `agentmsg.ps1 audit -Days 7 -OutDir <directory>` | Generate a Markdown audit report for the last N days: message table, cache hit ratios, per-`TaskTag` cost/cache allocation, `task` vs `amend` cache comparison, HTTP 429 rate-limit breakdown, session health, failures and write violations (native Codex logs omit USD cost and are reported honestly; optional `pricing` computes `estimatedCostUsd`) |
+| `agentmsg.ps1 doctor [-Bundle] [-OutDir <directory>]` | Full-chain health check: daemon and autostart, execution channels, `bus.config.json` preflight validation, paused queues, session health, failure queue and core state integrity; `-Bundle` exports a secret-redacted, body-free diagnostic zip |
+| `agentmsg.ps1 watch -Id <msgId> [-Brief]` | Live running snapshot: session, phase, last activity, 4-state stall diagnostics, steer count, landed files, stage hand-in state; `result -Id <msgId> -Brief` and `status -Brief` print a one-line plain summary |
+| `agentmsg.ps1 steer` / `queue` | Inject mid-run guidance into a running Codex turn (or `-FallbackAmend` for Claude/DSH); list, pause, resume (`-Discard`), or recall queued messages per session |
 
 Companion commands: `status` shows the heartbeat and queues; `wait -Id` / `result -Id` retrieve results (`result` attaches `receiptCheck`; `-VerifyFiles` does a deep check); `sessions` shows the session ledger (including `autoNewOnNext` and `handoffDue`); `version` shows the bus version; `pause` / `resume` pause and resume dispatching.
 

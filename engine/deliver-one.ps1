@@ -101,6 +101,110 @@ Write-JsonAtomic $workerPath ([ordered]@{
 try {
   Write-MsgLog ("deliver v$($script:BusVersion) start: {0} -> {1}  action={2}  cwd={3}  timeout={4}m  handIn={5}s  checkpoint={6}m" -f $req.from, $req.to, $(if ($req.action) { $req.action } else { 'task' }), $normCwd, $timeoutMinutes, $handInSeconds, $checkpointMinutes)
 
+  # ---------------- v2.9.0：共享基线文件乐观锁（开工前二次 SHA256 核验防覆盖） ----------------
+  $reqBaseFiles = @()
+  if ($req.PSObject.Properties['baseFiles'] -and $req.baseFiles) { $reqBaseFiles = @($req.baseFiles) }
+  $driftPolicy = if ($req.PSObject.Properties['onBaseDrift'] -and -not [string]::IsNullOrWhiteSpace([string]$req.onBaseDrift)) {
+    ([string]$req.onBaseDrift).Trim().ToLowerInvariant()
+  } else {
+    $script:BaseDriftDefaultPolicy
+  }
+  $baseDrift = $null
+  $inputDrifted = $false
+  if ($reqBaseFiles.Count -gt 0) {
+    $baseDrift = Test-BaseFilesDrift -BaseFiles $reqBaseFiles -Policy $driftPolicy
+    $inputDrifted = [bool]$baseDrift.drifted
+    try { $req | Add-Member -Force -NotePropertyName baseDrift -NotePropertyValue $baseDrift } catch { }
+    try { $req | Add-Member -Force -NotePropertyName inputDrifted -NotePropertyValue $inputDrifted } catch { }
+    if ($inputDrifted) {
+      Write-MsgLog ("baseFiles drift detected (policy={0}): {1}" -f $driftPolicy, [string]$baseDrift.summary)
+      if ($driftPolicy -eq 'block') {
+        $driftErr = ('共享基线文件已在排队期间变动（OnBaseDrift=block 已中止防覆盖）：' + [string]$baseDrift.summary)
+        $finishedDriftAt = (Get-Date).ToString('o')
+        try { Clear-SeenDedup $req } catch { }
+        $qpDrift = $false; $qpDriftReason = $null; $qpDriftIds = @()
+        if ($script:QueuePauseOnFailure) {
+          try {
+            $waitingDrift = @(Get-QueuedSessionInboxItems -SessionKey $sessionKey)
+            if ($waitingDrift.Count -gt 0) {
+              $qpDriftIds = @($waitingDrift | ForEach-Object { [string]$_.id })
+              $qpDriftReason = ("上一轮 {0} 因共享基线文件漂移被阻断（base_drift），已自动暂停同会话后续 {1} 条排队指令；请核查后用 queue resume 或 queue recall 处理" -f $Id, $waitingDrift.Count)
+              Set-SessionQueuePaused -SessionKey $sessionKey -TriggerMsgId $Id -Reason $qpDriftReason -TriggerStatus 'error' -TriggerPhase 'base_drift' -QueuedIds $qpDriftIds | Out-Null
+              $qpDrift = $true
+              Append-Ledger ([ordered]@{ ts = $finishedDriftAt; event = 'queue_paused'; id = $Id; sessionKey = $sessionKey; queuedCount = $waitingDrift.Count; queuedIds = $qpDriftIds; reason = $qpDriftReason })
+            }
+          } catch { }
+        }
+        $driftOut = [ordered]@{
+          id               = [string]$req.id
+          from             = [string]$req.from
+          to               = [string]$req.to
+          type             = [string]$req.type
+          action           = $(if ($req.action) { [string]$req.action } else { 'task' })
+          root             = [string]$req.root
+          parent           = [string]$req.parent
+          depth            = [int]$req.depth
+          maxDepth         = [int]$req.maxDepth
+          cwd              = $normCwd
+          taskTag          = [string]$req.taskTag
+          taskScope        = $taskScope
+          sessionKey       = $sessionKey
+          readOnly         = [bool]$req.readOnly
+          writeScope       = [string]$req.writeScope
+          baseFiles        = @($reqBaseFiles)
+          onBaseDrift      = $driftPolicy
+          inputDrifted     = $true
+          baseDrift        = $baseDrift
+          forFile                = $(if ($req.PSObject.Properties['forFile']) { $req.forFile } else { $null })
+          memoryFile             = $(if ($req.PSObject.Properties['memoryFile']) { $req.memoryFile } else { $null })
+          memoryFileInherited    = $(if ($req.PSObject.Properties['memoryFileInherited']) { [bool]$req.memoryFileInherited } else { $false })
+          memoryFileSourceMsgId  = $(if ($req.PSObject.Properties['memoryFileSourceMsgId']) { $req.memoryFileSourceMsgId } else { $null })
+          queuePaused      = $qpDrift
+          queuePauseReason = $qpDriftReason
+          queuePausedIds   = @($qpDriftIds)
+          status           = 'error'
+          phase            = 'finished'
+          failedPhase      = 'base_drift'
+          sessionId        = $null
+          reusedSession    = $false
+          reply            = $null
+          error            = $driftErr
+          startedAt        = $startedAt
+          finishedAt       = $finishedDriftAt
+          durationSeconds  = 0
+        }
+        Write-JsonAtomic (Join-BusIdPath 'queue\outbox' $Id '.json') $driftOut
+        $recD = Get-MsgRecord $Id
+        if ($recD) {
+          $recD | Add-Member -Force -NotePropertyName status -NotePropertyValue 'error'
+          $recD | Add-Member -Force -NotePropertyName inputDrifted -NotePropertyValue $true
+          $recD | Add-Member -Force -NotePropertyName error -NotePropertyValue $driftErr
+          $recD | Add-Member -Force -NotePropertyName finishedAt -NotePropertyValue $finishedDriftAt
+          Save-MsgRecord $recD
+        }
+        Append-Ledger ([ordered]@{
+          ts           = $finishedDriftAt
+          event        = 'finished'
+          id           = [string]$req.id
+          from         = [string]$req.from
+          to           = [string]$req.to
+          action       = $driftOut.action
+          status       = 'error'
+          failedPhase  = 'base_drift'
+          root         = [string]$req.root
+          cwd          = $normCwd
+          taskTag      = [string]$req.taskTag
+          sessionKey   = $sessionKey
+          inputDrifted = $true
+          queuePaused  = $qpDrift
+          reason       = $driftErr
+        })
+        try { Move-Item -LiteralPath $reqPath -Destination (Join-BusIdPath 'queue\done' $Id '.json') -Force } catch { }
+        exit 0
+      }
+    }
+  }
+
   $prompt = (New-EnvelopeText -Req $req -SessionKey $sessionKey) + "`r`n`r`n" + [string]$req.body
   $busMeta = [ordered]@{
     msgId         = [string]$req.id
@@ -183,14 +287,16 @@ try {
     $stageEntry = $null
     foreach ($pe in $entries) { if ([string]$pe.status -eq 'stage') { $stageEntry = $pe } }
 
-    $sid = $null; $native = $null; $liveSummary = $null; $liveLast = $null; $activity = $null; $hbAt = $null; $cpSent = $false; $cpErr = $null
+    $sid = $null; $native = $null; $liveSummary = $null; $liveLast = $null; $activity = $null; $hbAt = $null; $cpSent = $false; $cpErr = $null; $actKind = ''
     if ($Live) {
       if ($Live.sessionId) { $sid = [string]$Live.sessionId }
       if ($Live.nativeLogPath) { $native = [string]$Live.nativeLogPath }
       if ($Live.lastSummary) { $liveSummary = [string]$Live.lastSummary }
+      if ($Live.PSObject.Properties['activityKind'] -and $Live.activityKind) { $actKind = [string]$Live.activityKind }
       if ($Live.activity) {
         $activity = $Live.activity
         if ((-not $liveSummary) -and $Live.activity.lastSummary) { $liveSummary = [string]$Live.activity.lastSummary }
+        if ((-not $actKind) -and $Live.activity.PSObject.Properties['activityKind'] -and $Live.activity.activityKind) { $actKind = [string]$Live.activity.activityKind }
         if ($Live.activity.checkpointSent) { $cpSent = $true }
         if ((-not $cpErr) -and $Live.activity.checkpointError) { $cpErr = [string]$Live.activity.checkpointError }
       }
@@ -282,6 +388,21 @@ try {
       note                  = $cpNote
     }
 
+    # v2.8.0：停滞四态细分 + 运行中引导队列快照
+    $stallDiag = Get-StallDiagnostics -LastActivityAt $lastDt -ActivityKind $actKind -Now $now
+    $liveSteers = @(Get-SteerEntries -Id $Id)
+    $liveSteerSummary = @($liveSteers | ForEach-Object {
+      [ordered]@{
+        steerId          = [string]$_.steerId
+        from             = [string]$_.from
+        status           = [string]$_.status
+        createdAt        = [string]$_.createdAt
+        appliedAt        = $_.appliedAt
+        appliedAtSeconds = $_.appliedAtSeconds
+        error            = $_.error
+      }
+    })
+
     $running = [ordered]@{
       id               = [string]$req.id
       from             = [string]$req.from
@@ -312,6 +433,12 @@ try {
       finishedAt       = $null
       lastActivityAt   = $lastDt.ToString('o')
       lastSummary      = $lastSummary
+      activityKind     = $stallDiag.activityKind
+      stallReason      = $stallDiag.stallReason
+      stallLabel       = $stallDiag.label
+      silentSeconds    = [int]$stallDiag.silentSeconds
+      steersCount      = $liveSteerSummary.Count
+      steers           = @($liveSteerSummary)
       lastProgress     = $latestProg
       heartbeatAt      = $hbAt
       liveActivity     = $activity
@@ -529,6 +656,7 @@ try {
       handInSeconds  = $handInSeconds
       checkpointMinutes = $checkpointMinutes
       checkpointSeconds = $checkpointSeconds
+      steerDir       = (Join-BusIdPath 'state\steer' $Id '')
       resumeThreadId = $(if ($SessionId) { $SessionId } else { '' })
       busMeta        = $busMeta
     }
@@ -793,11 +921,46 @@ try {
   if ($isAutoDeclared) {
     $warnParts += '正文首行缺少「【池】…｜目标目录 <路径>」声明，v2.0.2 已自动补齐【自动补声明】并记入审计（后续切换硬拒后将直接拒单）'
   }
+  if ($inputDrifted -and $baseDrift) {
+    $warnParts += ('共享基线文件开工前检测到漂移（已通过信封提醒重读磁盘最新版）：' + [string]$baseDrift.summary)
+  }
 
   $auditOut['writeViolation']    = $writeViolation
   $auditOut['violationType']     = $violationType
   $auditOut['violationFiles']    = @($violationFiles)
   $auditOut['writeVerification'] = $writeVerification
+
+  # v2.9.0：原生日志成本、缓存命中率与 429 限流精算（零代理）
+  $normToken = $null
+  try {
+    $normToken = Get-NormalizedTokenAudit -Audit $auditOut -To ([string]$req.to) -ErrorText ([string]$res.error) -OutboxStatus ([string]$res.status)
+    $auditOut['tokenSummary'] = [ordered]@{
+      hasUsage            = [bool]$normToken.hasUsage
+      model               = $normToken.model
+      usageScope          = [string]$normToken.usageScope
+      inputTokens         = [long]$normToken.inputTokens
+      uncachedInputTokens = [long]$normToken.uncachedInputTokens
+      cacheReadTokens     = [long]$normToken.cacheReadTokens
+      cacheWriteTokens    = [long]$normToken.cacheWriteTokens
+      outputTokens        = [long]$normToken.outputTokens
+      reasoningTokens     = [long]$normToken.reasoningTokens
+      totalTokens         = [long]$normToken.totalTokens
+      cacheHitRatio       = $normToken.cacheHitRatio
+      contextUsedTokens   = $normToken.contextUsedTokens
+      contextWindow       = $normToken.contextWindow
+      costUsd             = $normToken.costUsd
+      estimatedCostUsd    = $normToken.estimatedCostUsd
+    }
+    $auditOut['rateLimited']   = [bool]$normToken.rateLimit.hit
+    $auditOut['rateLimitHits'] = [int]$normToken.rateLimit.count
+    $auditOut['rateLimit']     = $normToken.rateLimit
+    if ($normToken.rateLimit.hit) {
+      $warnParts += ('本轮触发上游限流（429/529，命中 ' + [int]$normToken.rateLimit.count + ' 次）' + $(if ($normToken.rateLimit.detail) { '：' + [string]$normToken.rateLimit.detail } else { '' }))
+    }
+  } catch {
+    Write-MsgLog ('token/rateLimit audit normalize warning: ' + $_.Exception.Message)
+  }
+
   $warningText = if ($warnParts.Count -gt 0) { ($warnParts -join '；') } else { $null }
 
   # ---------------- v2.6.0：收口自动回执 + 阶段交卷汇总 ----------------
@@ -871,6 +1034,53 @@ try {
     }
   } catch { Write-MsgLog ('checkpoint summary failed: ' + $_.Exception.Message) }
 
+  # ---------------- v2.8.0：收口清理未消费引导 + 失败/违规自动暂停同会话后续排队 ----------------
+  try { Expire-PendingSteers -Id $Id | Out-Null } catch { }
+  $finalSteers = @()
+  try {
+    $finalSteers = @(Get-SteerEntries -Id $Id | ForEach-Object {
+      [ordered]@{
+        steerId          = [string]$_.steerId
+        from             = [string]$_.from
+        status           = [string]$_.status
+        createdAt        = [string]$_.createdAt
+        appliedAt        = $_.appliedAt
+        appliedAtSeconds = $_.appliedAtSeconds
+        error            = $_.error
+      }
+    })
+  } catch { $finalSteers = @() }
+
+  $queuePaused = $false
+  $queuePauseReason = $null
+  $queuePausedIds = @()
+  $shouldPauseQueue = ($script:QueuePauseOnFailure -and ([string]$res.status -eq 'error')) -or ($script:QueuePauseOnWriteViolation -and $writeViolation)
+  if ($shouldPauseQueue) {
+    try {
+      # 此时 workerPath 尚未删除，daemon 不会抢走同会话仍在 inbox 排队的后续消息
+      $waitingItems = @(Get-QueuedSessionInboxItems -SessionKey $sessionKey)
+      if ($waitingItems.Count -gt 0) {
+        $queuePausedIds = @($waitingItems | ForEach-Object { [string]$_.id })
+        $causeDesc = if ($writeViolation) { '检测到写域/只读违规' } else { ('执行失败（' + $(if ($res.failedPhase) { [string]$res.failedPhase } else { 'error' }) + '）') }
+        $queuePauseReason = ("上一轮 {0} {1}，已自动暂停同会话后续 {2} 条排队指令（{3}）；请核查后用 agentmsg.ps1 queue resume 或 queue recall 处理" -f $Id, $causeDesc, $waitingItems.Count, ($queuePausedIds -join '、'))
+        Set-SessionQueuePaused -SessionKey $sessionKey -TriggerMsgId $Id -Reason $queuePauseReason -TriggerStatus ([string]$res.status) -TriggerPhase ([string]$res.failedPhase) -WriteViolation $writeViolation -QueuedIds $queuePausedIds | Out-Null
+        $queuePaused = $true
+        Append-Ledger ([ordered]@{
+          ts          = $finishedAt
+          event       = 'queue_paused'
+          id          = $Id
+          sessionKey  = $sessionKey
+          queuedCount = $waitingItems.Count
+          queuedIds   = $queuePausedIds
+          reason      = $queuePauseReason
+        })
+        Write-MsgLog ("queue auto-paused: session={0} waiting={1} reason={2}" -f $sessionKey, $waitingItems.Count, $queuePauseReason)
+      }
+    } catch {
+      Write-MsgLog ('queue auto-pause warning: ' + $_.Exception.Message)
+    }
+  }
+
   $out = [ordered]@{
     id                     = [string]$req.id
     from                   = [string]$req.from
@@ -890,6 +1100,18 @@ try {
     blind                  = [bool]$req.blind
     blindInputs            = $(if ($req.blindInputs) { @($req.blindInputs) } else { @() })
     denyPaths              = $(if ($req.denyPaths) { @($req.denyPaths) } else { @() })
+    baseFiles              = @($reqBaseFiles)
+    onBaseDrift            = $driftPolicy
+    inputDrifted           = $inputDrifted
+    baseDrift              = $baseDrift
+    forFile                = $(if ($req.PSObject.Properties['forFile']) { $req.forFile } else { $null })
+    memoryFile             = $(if ($req.PSObject.Properties['memoryFile']) { $req.memoryFile } else { $null })
+    memoryFileInherited    = $(if ($req.PSObject.Properties['memoryFileInherited']) { [bool]$req.memoryFileInherited } else { $false })
+    memoryFileSourceMsgId  = $(if ($req.PSObject.Properties['memoryFileSourceMsgId']) { $req.memoryFileSourceMsgId } else { $null })
+    rateLimited            = $(if ($normToken) { [bool]$normToken.rateLimit.hit } else { $false })
+    rateLimitHits          = $(if ($normToken) { [int]$normToken.rateLimit.count } else { 0 })
+    cacheHitRatio          = $(if ($normToken) { $normToken.cacheHitRatio } else { $null })
+    estimatedCostUsd       = $(if ($normToken) { $normToken.estimatedCostUsd } else { $null })
     mergedFrom             = $(if ($req.mergedFrom) { @($req.mergedFrom) } else { @() })
     incompleteBrief        = [bool]$req.incompleteBrief
     brief                  = $(if ($req.brief) { $req.brief } else { $null })
@@ -900,6 +1122,11 @@ try {
     handInSeconds          = $handInSeconds
     checkpointMinutes      = $checkpointMinutes
     checkpoint             = $finalCheckpoint
+    steersCount            = $finalSteers.Count
+    steers                 = @($finalSteers)
+    queuePaused            = $queuePaused
+    queuePauseReason       = $queuePauseReason
+    queuePausedIds         = @($queuePausedIds)
     status                 = [string]$res.status
     phase                  = 'finished'
     failedPhase            = $(if ([string]$res.status -ne 'done') { [string]$res.failedPhase } else { $null })
@@ -944,6 +1171,8 @@ try {
     $rec | Add-Member -Force -NotePropertyName durationSeconds -NotePropertyValue $durationSec
     $rec | Add-Member -Force -NotePropertyName nativeLogPath -NotePropertyValue $res.nativeLogPath
     $rec | Add-Member -Force -NotePropertyName receiptPath -NotePropertyValue $autoReceiptPath
+    $rec | Add-Member -Force -NotePropertyName inputDrifted -NotePropertyValue $inputDrifted
+    $rec | Add-Member -Force -NotePropertyName rateLimited -NotePropertyValue $(if ($normToken) { [bool]$normToken.rateLimit.hit } else { $false })
     $rec | Add-Member -Force -NotePropertyName error -NotePropertyValue $out.error
     Save-MsgRecord $rec
   }
@@ -968,6 +1197,12 @@ try {
     writeViolation         = $writeViolation
     violation              = $violationType
     writeVerification      = $writeVerification
+    inputDrifted           = $inputDrifted
+    forFile                = $out.forFile
+    rateLimited            = $out.rateLimited
+    rateLimitHits          = $out.rateLimitHits
+    cacheHitRatio          = $out.cacheHitRatio
+    costUsd                = $(if ($normToken) { $normToken.costUsd } else { $null })
     taskTag                = [string]$req.taskTag
     taskScope              = $taskScope
     sessionKey             = $sessionKey
@@ -976,6 +1211,8 @@ try {
     incompleteBrief        = [bool]$req.incompleteBrief
     timeoutMinutes         = $timeoutMinutes
     checkpointMinutes      = $checkpointMinutes
+    steersCount            = $finalSteers.Count
+    queuePaused            = $queuePaused
     artifactCount          = @($artifactFiles).Count
     receiptPath            = $autoReceiptPath
     reusedSession          = $actualReused

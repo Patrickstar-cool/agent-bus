@@ -22,8 +22,8 @@ Windows 10/11 · PowerShell 5.1+ · MIT · no external dependencies
 Because most of them want a server, a protocol SDK, or a new runtime. This is the opposite:
 
 - **No server.** One PowerShell script plus a folder. Nothing listens on a port. Uninstall = delete a scheduled task.
-- **A closed loop, not just forwarding.** Rework (max 2 rounds), objections with evidence, incremental patches, timeout salvage (`partial`), and full chain tracing of who asked whom for what.
-- **Built to run for months.** A daemon with a heartbeat, a 5-minute watchdog, a `doctor` self-check, and a session ledger that survives reboots.
+- **A closed loop, not just forwarding.** Rework (max 2 rounds), objections with evidence, file-targeted incremental patches (`-ForFile`), shared-file optimistic locking (`-BaseFiles`), mid-run steering (`steer`), failure queue auto-pause, timeout salvage (`partial`), and full chain tracing of who asked whom for what.
+- **Built to run for months.** A daemon with a heartbeat, a 5-minute watchdog, a `doctor` self-check (with config validation and sanitized `-Bundle` zip export), proxy-free native cost/cache/429 accounting, and a session ledger with automatic handover.
 
 ## 30-second quickstart
 
@@ -57,12 +57,14 @@ $bus = "$env:USERPROFILE\.agent-bus\bin\agentmsg.ps1"
 
 | Command | What it does |
 |---|---|
-| `send` | Deliver a task to another agent (`-Action task/rework/objection/followup/amend`) |
-| `result` / `wait` | Read the reply, or block until it lands |
-| `status` | Queue depth, daemon health, recent messages |
-| `trace -Id <msg>` | The whole call tree: who asked whom, with native log paths |
-| `audit -Days 7` | Markdown report of recent activity |
-| `doctor` | One-shot health check; `overall: OK` means green |
+| `send` | Deliver a task (`-Action task/rework/objection/followup/amend`, `-BaseFiles`, `-ForFile`, `-MemoryFile`) |
+| `result` / `wait` / `watch` | Read the reply (`-VerifyFiles` / `-Brief`), block until it lands, or watch live running progress & stall diagnostics |
+| `steer` | Inject mid-run guidance into a running Codex turn (or `-FallbackAmend` to queue a patch for Claude/DSH) |
+| `queue` | Inspect, pause, resume (`-Discard`), or recall queued messages per session |
+| `status` | Queue depth, daemon health, recent messages (`-Brief`) |
+| `trace` | Full call tree (`-Id <msg>`) or file provenance lookup (`-File <path>`) with native log paths |
+| `audit -Days 7` | Markdown report with per-`TaskTag` cost/cache allocation and HTTP 429 rate-limit breakdown |
+| `doctor` | One-shot health + `bus.config.json` check (`-Bundle` exports a secret-redacted diagnostic zip) |
 | `pause` / `resume` | Stop and restart dispatching without killing the daemon |
 
 ## Requirements

@@ -24,8 +24,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-BUS_ROOT = Path.home() / ".agent-bus"
+BUS_ROOT = Path(os.environ["AGENT_BUS_HOME"]).resolve() if os.environ.get("AGENT_BUS_HOME") else (Path.home() / ".agent-bus")
 BUS_INBOX = BUS_ROOT / "queue" / "inbox"
+BUS_STEER_ROOT = BUS_ROOT / "state" / "steer"
 CODEX_ROOT = BUS_ROOT / "codex"
 INBOX = CODEX_ROOT / "inbox"
 PROCESSING = CODEX_ROOT / "processing"
@@ -36,6 +37,85 @@ THREADS = CODEX_ROOT / "threads"
 UTF8 = "utf-8"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+RATE_LIMIT_RE = re.compile(r"(?i)\b429\b|too many requests|rate[\s_-]?limit|overloaded|\b529\b")
+
+
+def extract_total_usage(tu: dict[str, Any] | None) -> dict[str, int] | None:
+    """从 Codex thread/tokenUsage/updated 载荷提取 total 计数字典。"""
+    if not isinstance(tu, dict):
+        return None
+    src = tu.get("total") if isinstance(tu.get("total"), dict) else tu
+    if not isinstance(src, dict):
+        return None
+    if not any(k in src for k in ("inputTokens", "totalTokens", "outputTokens")):
+        return None
+    out: dict[str, int] = {}
+    for k in (
+        "totalTokens",
+        "inputTokens",
+        "cachedInputTokens",
+        "cacheWriteInputTokens",
+        "outputTokens",
+        "reasoningOutputTokens",
+    ):
+        try:
+            out[k] = max(0, int(src.get(k) or 0))
+        except Exception:
+            out[k] = 0
+    if out["totalTokens"] <= 0:
+        out["totalTokens"] = out["inputTokens"] + out["outputTokens"]
+    return out
+
+
+def diff_usage_totals(end: dict[str, int], base: dict[str, int]) -> dict[str, int]:
+    """计算续聊 turn 真实增量（避免 thread 累计值跨单重复记账）。"""
+    out: dict[str, int] = {}
+    for k in (
+        "totalTokens",
+        "inputTokens",
+        "cachedInputTokens",
+        "cacheWriteInputTokens",
+        "outputTokens",
+        "reasoningOutputTokens",
+    ):
+        out[k] = max(0, int(end.get(k, 0)) - int(base.get(k, 0)))
+    if out["totalTokens"] <= 0:
+        out["totalTokens"] = out["inputTokens"] + out["outputTokens"]
+    return out
+
+
+def detect_rate_limit_error(err_obj: Any) -> tuple[bool, str | None, str | None]:
+    """从 Codex 协议错误对象或错误字符串中识别 429/529/rate_limit 限流事件。"""
+    if err_obj is None:
+        return False, None, None
+    status_code: int | None = None
+    parts: list[str] = []
+    if isinstance(err_obj, dict):
+        msg = err_obj.get("message")
+        if msg:
+            parts.append(str(msg))
+        extra = err_obj.get("additionalDetails")
+        if extra:
+            parts.append(str(extra))
+        info = err_obj.get("codexErrorInfo")
+        if isinstance(info, dict):
+            for k, v in info.items():
+                if isinstance(v, dict) and v.get("httpStatusCode") is not None:
+                    try:
+                        status_code = int(v["httpStatusCode"])
+                    except Exception:
+                        pass
+                if "ratelimit" in str(k).lower() or "usagelimit" in str(k).lower():
+                    parts.append(str(k))
+    else:
+        parts.append(str(err_obj))
+
+    combined = re.sub(r"\s+", " ", "；".join(p for p in parts if p)).strip()
+    if status_code in (429, 529) or (combined and RATE_LIMIT_RE.search(combined)):
+        kind = "overloaded_529" if (status_code == 529 or re.search(r"(?i)\b529\b|overloaded", combined)) else "http_429"
+        detail = (combined[:180] + "…") if len(combined) > 180 else (combined or f"HTTP {status_code}")
+        return True, kind, detail
+    return False, None, None
 
 NOISY_DELTA_METHODS = {
     "item/reasoning/summaryTextDelta",
@@ -228,10 +308,12 @@ class CodexAppServer:
         timeout_seconds: int,
         *,
         thread_id: str = "",
+        resumed: bool = False,
         grace_seconds: int = 0,
         hand_in_text: str = "",
         checkpoint_seconds: int = 0,
         checkpoint_text: str = "",
+        steer_dir: Path | None = None,
         heartbeat_cb: Any = None,
         heartbeat_interval: float = 2.0,
     ) -> tuple[dict[str, Any] | None, list[str], dict[str, Any], bool]:
@@ -241,17 +323,30 @@ class CodexAppServer:
         硬超时不再抛异常丢掉半成品：正文与 touchedFiles 一起带回，由调用方落盘成 partial。
         到点前 grace_seconds 秒投一条收尾指令（turn/steer），让它先交卷。
         v2.6.0：阶段交卷点（checkpoint_seconds）到了也投 turn/steer；heartbeat_cb 定期上报活动摘要供总线 running 快照。
+        v2.8.0：支持运行中主动引导目录（steer_dir）轮询注入 + 细粒度活动类型（activityKind: tool_running/awaiting_model/writing_reply/silent_alive）。
+        v2.9.0：续聊 turn 级 token 差分（防 thread 累计值重复计数）+ 429/限流事件（含中途重试）精准捕获。
         """
         texts: list[str] = []
         touched_files: list[str] = []
         touched_seen: set[str] = set()
         seen_item_ids: set[str] = set()
+        active_tool_ids: dict[str, str] = {}
         commands_count = 0
         usage: dict[str, Any] | None = None
+        baseline_usage: dict[str, int] | None = None
+        turn_usage_seen = False
         model_name: str | None = None
         last_activity_at = now_iso()
         last_summary = "执行器已接单，等待 Codex 首个事件…"
+        activity_kind = "awaiting_model"
         events_count = 0
+        user_steers: list[dict[str, Any]] = []
+        handled_steer_files: set[str] = set()
+        rate_limit_hits = 0
+        rate_limit_retries = 0
+        rate_limit_kind: str | None = None
+        rate_limit_detail: str | None = None
+        rate_limit_last_at: str | None = None
 
         def record_file(p: Any) -> None:
             if not p or not isinstance(p, str):
@@ -322,7 +417,8 @@ class CodexAppServer:
                 record_file(item.get("path") or item.get("filePath"))
 
         def process_event(obj: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
-            nonlocal usage, model_name, last_activity_at, last_summary, events_count
+            nonlocal usage, baseline_usage, turn_usage_seen, model_name, last_activity_at, last_summary, activity_kind, events_count
+            nonlocal rate_limit_hits, rate_limit_retries, rate_limit_kind, rate_limit_detail, rate_limit_last_at
             method = obj.get("method")
             params = obj.get("params") or {}
             if method:
@@ -334,24 +430,86 @@ class CodexAppServer:
                     model_name = str(th["model"])
             elif method == "thread/tokenUsage/updated":
                 tu = params.get("tokenUsage") or params
+                ev_turn_id = str(params.get("turnId") or "")
                 if isinstance(tu, dict):
-                    usage = tu
+                    if ev_turn_id and ev_turn_id != str(turn_id):
+                        # 续聊回放上一轮的 thread 累计值，记作本轮基线（用于算单轮差分）
+                        base_tot = extract_total_usage(tu)
+                        if base_tot is not None:
+                            baseline_usage = base_tot
+                    else:
+                        usage = tu
+                        turn_usage_seen = True
+            elif method == "error":
+                is_rl, rl_k, rl_d = detect_rate_limit_error(params.get("error"))
+                if is_rl:
+                    rate_limit_hits += 1
+                    if params.get("willRetry"):
+                        rate_limit_retries += 1
+                        last_summary = "遭遇 429 限流，等待自动重试…"
+                    rate_limit_kind = rl_k
+                    rate_limit_detail = rl_d
+                    rate_limit_last_at = now_iso()
+            elif method == "account/rateLimits/updated":
+                rl_info = params.get("rateLimits") if isinstance(params.get("rateLimits"), dict) else {}
+                reached = rl_info.get("rateLimitReachedType")
+                spend_hit = bool(rl_info.get("spendControlReached"))
+                if reached or spend_hit:
+                    rate_limit_hits += 1
+                    rate_limit_kind = str(reached or "spend_control")
+                    rate_limit_detail = f"account rate limit reached: {rate_limit_kind}"
+                    rate_limit_last_at = now_iso()
             elif method == "item/started":
                 item = params.get("item") or {}
                 if isinstance(item, dict) and item:
                     summarize_item(item, completed=False)
+                    itype = str(item.get("type") or "")
+                    iid = str(item.get("id") or f"anon-{events_count}")
+                    if itype in ("commandExecution", "fileChange", "fileEdit", "patch", "applyPatch", "mcpToolCall", "webSearch"):
+                        active_tool_ids[iid] = itype
+                        activity_kind = "tool_running"
+                    elif itype == "agentMessage":
+                        activity_kind = "writing_reply"
+                    else:
+                        if not active_tool_ids:
+                            activity_kind = "awaiting_model"
             elif method == "item/completed":
                 item = params.get("item") or {}
                 if isinstance(item, dict):
                     inspect_item(item)
-                    if str(item.get("type") or "") in ("commandExecution", "fileChange", "fileEdit", "patch", "applyPatch", "agentMessage", "mcpToolCall", "webSearch"):
+                    itype = str(item.get("type") or "")
+                    iid = str(item.get("id") or "")
+                    if iid and iid in active_tool_ids:
+                        active_tool_ids.pop(iid, None)
+                    elif itype in ("commandExecution", "fileChange", "fileEdit", "patch", "applyPatch", "mcpToolCall", "webSearch"):
+                        # 兜底：无 id 时清同类型活跃项
+                        for k_id, k_tp in list(active_tool_ids.items()):
+                            if k_tp == itype:
+                                active_tool_ids.pop(k_id, None)
+                                break
+                    activity_kind = "tool_running" if active_tool_ids else "awaiting_model"
+                    if itype in ("commandExecution", "fileChange", "fileEdit", "patch", "applyPatch", "agentMessage", "mcpToolCall", "webSearch"):
                         summarize_item(item, completed=True)
             elif method == "item/agentMessage/delta":
                 last_summary = "正在撰写答复…"
+                activity_kind = "writing_reply"
+            elif method in ("item/commandExecution/outputDelta", "item/fileChange/outputDelta"):
+                activity_kind = "tool_running"
+            elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+                if not active_tool_ids:
+                    activity_kind = "awaiting_model"
             elif method == "turn/completed":
                 turn = params.get("turn") or {}
                 if str(turn.get("id")) != str(turn_id):
                     return False, None
+                active_tool_ids.clear()
+                if turn.get("error"):
+                    is_rl, rl_k, rl_d = detect_rate_limit_error(turn.get("error"))
+                    if is_rl and rate_limit_hits == 0:
+                        rate_limit_hits = 1
+                        rate_limit_kind = rl_k
+                        rate_limit_detail = rl_d
+                        rate_limit_last_at = now_iso()
                 for item in turn.get("items") or []:
                     if isinstance(item, dict):
                         inspect_item(item)
@@ -359,6 +517,14 @@ class CodexAppServer:
             elif method == "turn/failed":
                 turn = params.get("turn") or {}
                 if not turn.get("id") or str(turn.get("id")) == str(turn_id):
+                    active_tool_ids.clear()
+                    if turn.get("error"):
+                        is_rl, rl_k, rl_d = detect_rate_limit_error(turn.get("error"))
+                        if is_rl and rate_limit_hits == 0:
+                            rate_limit_hits = 1
+                            rate_limit_kind = rl_k
+                            rate_limit_detail = rl_d
+                            rate_limit_last_at = now_iso()
                     return True, obj
             return False, None
 
@@ -381,10 +547,25 @@ class CodexAppServer:
         last_heartbeat = 0.0
 
         def audit_snapshot() -> dict[str, Any]:
+            turn_usage_out: dict[str, int] | None = None
+            usage_scope_out = "none"
+            if turn_usage_seen and usage:
+                end_tot = extract_total_usage(usage)
+                if end_tot is not None:
+                    if not resumed:
+                        turn_usage_out = end_tot
+                        usage_scope_out = "thread_new"
+                    elif baseline_usage is not None:
+                        turn_usage_out = diff_usage_totals(end_tot, baseline_usage)
+                        usage_scope_out = "turn_delta"
+                    else:
+                        usage_scope_out = "thread_cumulative"
             return {
                 "touchedFiles": touched_files,
                 "commandsCount": commands_count,
                 "usage": usage,
+                "turnUsage": turn_usage_out,
+                "usageScope": usage_scope_out,
                 "model": model_name,
                 "handInSent": hand_in_sent,
                 "handInError": hand_in_error,
@@ -397,8 +578,18 @@ class CodexAppServer:
                 "checkpointAtSeconds": checkpoint_elapsed,
                 "lastActivityAt": last_activity_at,
                 "lastSummary": last_summary,
+                "activityKind": activity_kind,
+                "activeToolsCount": len(active_tool_ids),
                 "eventsCount": events_count,
                 "assistantMessages": len(texts),
+                "userSteers": list(user_steers),
+                "userSteersCount": len(user_steers),
+                "rateLimited": rate_limit_hits > 0,
+                "rateLimitHits": rate_limit_hits,
+                "rateLimitRetries": rate_limit_retries,
+                "rateLimitKind": rate_limit_kind,
+                "rateLimitDetail": rate_limit_detail,
+                "rateLimitLastAt": rate_limit_last_at,
             }
 
         def note(msg: str) -> None:
@@ -431,6 +622,95 @@ class CodexAppServer:
                     return True, final_local
             return False, None
 
+        def poll_user_steers() -> tuple[bool, dict[str, Any] | None]:
+            """v2.8.0：轮询 state/steer/<msgId>/*.json，把待处理引导经 turn/steer 注入当前 turn。"""
+            nonlocal last_summary, last_activity_at
+            if steer_dir is None or (not steer_dir.is_dir()):
+                return False, None
+            files = sorted(
+                (p for p in steer_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json" and not p.name.startswith(".")),
+                key=lambda p: p.name,
+            )
+            for sf in files:
+                if sf.name in handled_steer_files:
+                    continue
+                try:
+                    raw = sf.read_text(encoding=UTF8)
+                    if raw.startswith("\ufeff"):
+                        raw = raw[1:]
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    handled_steer_files.add(sf.name)
+                    continue
+                if str(obj.get("status") or "") != "pending":
+                    handled_steer_files.add(sf.name)
+                    continue
+                handled_steer_files.add(sf.name)
+                steer_id = str(obj.get("steerId") or sf.stem)
+                s_from = str(obj.get("from") or "unknown")
+                s_body = str(obj.get("body") or "").strip()
+                if not s_body:
+                    obj["status"] = "error"
+                    obj["appliedAt"] = now_iso()
+                    obj["error"] = "引导正文为空"
+                    try:
+                        write_json_atomic(sf, obj)
+                    except Exception:
+                        pass
+                    continue
+                elapsed_s = round(time.time() - started, 1)
+                steer_text = (
+                    f"【总线·运行中引导（来自 {s_from}，steer_id={steer_id}；不打断当前命令，请在下一步吸收调整）】\n"
+                    f"{s_body}"
+                )
+                s_err: str | None = None
+                try:
+                    self.request(
+                        "turn/steer",
+                        {
+                            "threadId": thread_id,
+                            "expectedTurnId": turn_id,
+                            "input": [{"type": "text", "text": steer_text}],
+                        },
+                        timeout=20,
+                    )
+                    obj["status"] = "applied"
+                    obj["appliedAt"] = now_iso()
+                    obj["appliedAtSeconds"] = elapsed_s
+                    obj["error"] = None
+                    short_b = s_body.replace("\r", " ").replace("\n", " ")
+                    if len(short_b) > 70:
+                        short_b = short_b[:70] + "…"
+                    last_summary = f"已注入运行中引导（{s_from}）：{short_b}"
+                    last_activity_at = now_iso()
+                    note(f"运行中引导已注入：{steer_id} from={s_from} at={elapsed_s}s")
+                except Exception as exc:
+                    s_err = str(exc)
+                    obj["status"] = "error"
+                    obj["appliedAt"] = now_iso()
+                    obj["appliedAtSeconds"] = elapsed_s
+                    obj["error"] = s_err
+                    note(f"WARN 运行中引导注入失败（{steer_id}）：{s_err}")
+                try:
+                    write_json_atomic(sf, obj)
+                except Exception:
+                    pass
+                user_steers.append({
+                    "steerId": steer_id,
+                    "from": s_from,
+                    "status": obj["status"],
+                    "appliedAt": obj.get("appliedAt"),
+                    "appliedAtSeconds": elapsed_s,
+                    "error": s_err,
+                })
+                done_st, final_st = drain_buffered()
+                if done_st and final_st is not None:
+                    return True, final_st
+                heartbeat(force=True)
+            return False, None
+
         # 先消费 wait_response 期间缓存的事件
         done0, final0 = drain_buffered()
         if done0 and final0 is not None:
@@ -439,6 +719,9 @@ class CodexAppServer:
 
         while True:
             now = time.time()
+            done_us, final_us = poll_user_steers()
+            if done_us and final_us is not None:
+                return final_us, texts, audit_snapshot(), False
             if checkpoint_at is not None and (not checkpoint_sent) and now >= checkpoint_at:
                 checkpoint_sent = True
                 checkpoint_elapsed = round(now - started, 1)
@@ -648,16 +931,21 @@ def main() -> int:
             "nativeLogPath": rollout_clean,
             "lastActivityAt": act.get("lastActivityAt") or now_iso(),
             "lastSummary": act.get("lastSummary") or "执行器已接单，正在运行…",
+            "activityKind": act.get("activityKind") or "awaiting_model",
             "heartbeatAt": now_iso(),
             "checkpointSent": bool(act.get("checkpointSent")),
             "checkpointError": act.get("checkpointError"),
             "checkpointAtSeconds": act.get("checkpointAtSeconds"),
+            "userSteersCount": int(act.get("userSteersCount") or 0),
             "activity": {
                 "phase": phase,
+                "activityKind": act.get("activityKind") or "awaiting_model",
+                "activeToolsCount": int(act.get("activeToolsCount") or 0),
                 "eventsCount": int(act.get("eventsCount") or 0),
                 "commandsCount": int(act.get("commandsCount") or 0),
                 "assistantMessages": int(act.get("assistantMessages") or 0),
                 "touchedFilesCount": len(act.get("touchedFiles") or []),
+                "userSteersCount": int(act.get("userSteersCount") or 0),
                 "model": act.get("model"),
                 "lastActivityAt": act.get("lastActivityAt"),
                 "lastSummary": act.get("lastSummary"),
@@ -829,14 +1117,18 @@ def main() -> int:
         log(f"turn started: {turn_id}")
         write_running(phase="working")
 
+        steer_dir_raw = str(task.get("steerDir") or "").strip()
+        steer_dir_path = Path(steer_dir_raw) if steer_dir_raw else (BUS_STEER_ROOT / bus_msg_id)
         completed, texts, turn_audit, timed_out = server.wait_turn(
             turn_id,
             timeout_total,
             thread_id=session_id or "",
+            resumed=resumed,
             grace_seconds=hand_in_seconds,
             hand_in_text=HAND_IN_TEXT,
             checkpoint_seconds=checkpoint_seconds,
             checkpoint_text=checkpoint_text,
+            steer_dir=steer_dir_path,
             heartbeat_cb=lambda snap: write_running(activity=snap, phase="working"),
             heartbeat_interval=2.0,
         )
@@ -848,6 +1140,8 @@ def main() -> int:
             "turnId": turn_id,
             "model": turn_audit.get("model") or th.get("model"),
             "usage": turn_audit.get("usage"),
+            "turnUsage": turn_audit.get("turnUsage"),
+            "usageScope": turn_audit.get("usageScope"),
             "commandsCount": turn_audit.get("commandsCount", 0),
             "touchedFiles": turn_audit.get("touchedFiles", []),
             "sandboxPolicy": sandbox_label,
@@ -863,7 +1157,16 @@ def main() -> int:
             "checkpointSent": bool(turn_audit.get("checkpointSent")),
             "checkpointError": turn_audit.get("checkpointError"),
             "checkpointAtSeconds": turn_audit.get("checkpointAtSeconds"),
+            "userSteers": turn_audit.get("userSteers") or [],
+            "userSteersCount": int(turn_audit.get("userSteersCount") or 0),
+            "rateLimited": bool(turn_audit.get("rateLimited")),
+            "rateLimitHits": int(turn_audit.get("rateLimitHits") or 0),
+            "rateLimitRetries": int(turn_audit.get("rateLimitRetries") or 0),
+            "rateLimitKind": turn_audit.get("rateLimitKind"),
+            "rateLimitDetail": turn_audit.get("rateLimitDetail"),
+            "rateLimitLastAt": turn_audit.get("rateLimitLastAt"),
             "lastActivityAt": turn_audit.get("lastActivityAt"),
+            "activityKind": turn_audit.get("activityKind"),
             "timedOut": bool(timed_out),
         }
         salvage_audit = audit_block
@@ -971,6 +1274,18 @@ def main() -> int:
             if salvage_audit:
                 # 就算整轮失败，也把已经看到的改动与命令数交回去，别让写域核验退回“无信息”
                 err_record["audit"] = salvage_audit
+            else:
+                is_rl_exc, rl_k_exc, rl_d_exc = detect_rate_limit_error(err)
+                if is_rl_exc:
+                    err_record["audit"] = {
+                        "deliveryId": task_id,
+                        "rateLimited": True,
+                        "rateLimitHits": 1,
+                        "rateLimitRetries": 0,
+                        "rateLimitKind": rl_k_exc,
+                        "rateLimitDetail": rl_d_exc,
+                        "rateLimitLastAt": finished_at,
+                    }
             write_json_atomic(out_path, err_record)
         except Exception:
             pass

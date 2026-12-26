@@ -1,15 +1,15 @@
-# AGENT-BUS v2.7.0 协议说明
+# AGENT-BUS v2.9.1 协议说明
 
-> AGENT-BUS 是 Windows 本机的多 Agent 消息总线。DSH、Claude Code、Codex 三方通过统一入口 `agentmsg.ps1` 互派任务、打回返工、提出异议、补充要求和查询结果；总线按会话串行分派，并留存全链路溯源与回执。
+> AGENT-BUS 是 Windows 本机的多 Agent 消息总线。DSH、Claude Code、Codex 三方通过统一入口 `agentmsg.ps1` 互派任务、打回返工、提出异议、运行中引导、补充要求和查询结果；总线按会话串行分派，并留存全链路溯源与回执。
 >
-> 本文描述 v2.7.0 的对外协议。若本文与发布包引擎的实际校验不一致，以引擎的校验结果为准。
+> 本文描述 v2.9.1 的对外协议。若本文与发布包引擎的实际校验不一致，以引擎的校验结果为准。
 
 ## 1. 基本模型
 
 - **唯一入口**：三方都只调用 `agentmsg.ps1`。不要直接读写总线的队列、状态或账本目录，否则会破坏去重、会话与溯源。
 - **消息流**：发送方 `send` → 消息进入待派队列 → 常驻守护进程按会话串行分派 → 目标 Agent 执行 → 结果写入 outbox 与账本。发送方用 `wait` / `result` 取结果。
 - **一条消息一个编号**：`msgId` 形如 `msg-YYYYMMDD-HHmmss-xxxxxx`；`root` 标识整条任务链，`parent` 指向直接上文。首条消息没有 `parent`。
-- **状态**：消息从排队（`queued`）进入运行（`running`），最终为 `done`、`partial` 或 `error`；被合并的补丁另有 `merged` 终态（见 §9）。
+- **状态**：消息从排队（`queued`）进入运行（`running`），最终为 `done`、`partial` 或 `error`；被合并的补丁另有 `merged` 终态（见 §9），在排队中撤回的消息记为 `recalled`。
 - **终态含义**：`done` 表示本轮执行结束，不自动等于验收通过；`partial` 表示到时限被收尾、留有半成品；`error` 表示失败。验收看产物文件，不看回执文案。
 
 **目标目录与首行声明**
@@ -66,9 +66,11 @@ agentmsg.ps1 send -From claude -To codex -Action amend -Parent <原任务 msgId>
 | `写权限` / `允许写域` | 只读声明，或允许改动的子目录 |
 | `主导提示` | 可选；`task` 发件人与登记主导不一致时提示，只警告不拦单 |
 | `盲判模式` / `输入哈希` / `禁止读取` | `-Blind` 的只读、输入文件哈希与禁读清单（见 §12） |
-| `增量补丁` / `补丁针对` / `回执要求` | `amend` 的差分约束与回执要求 |
+| `增量补丁` / `补丁针对` / `定向文件` / `回执要求` | `amend` 的差分约束、`-ForFile` 定向文件与回执要求 |
+| `基线文件` / `基线漂移` | `-BaseFiles` 共享文件乐观锁核验通过，或开工前发现文件已漂移的醒目警告（要求先重读磁盘最新版） |
+| `项目硬口径` | `-MemoryFile` 显式挂载（或 `-ForFile` 自动继承）的硬口径红线小抄（≤1024 字节） |
 | `合并投递` | 本条已并入 N 条排队中的同链补丁（见 §9） |
-| `可再派` / `转发命令` / `异议命令` / `进度自报` / `回复方式` | 链路预算提示、可直接复用的命令，以及“把结果作为最后一条答复返回”的要求 |
+| `可再派` / `转发命令` / `异议命令` / `进度自报` / `需人拍板` / `回复方式` | 链路预算提示、可直接复用的命令、遇需人类拍板立即收口的规范，以及“把结果作为最后一条答复返回”的要求 |
 
 消息入队时，总线在 `queue/inbox/<msgId>.json` 记录元数据，主要包括：`id`、`from`、`to`、`action`、`root`、`parent`、`depth`、`maxDepth`、`hop`、`cwd`、`taskTag`、`taskScope`、`writeScope`、`readOnly`、`blind`、`blindInputs`、`denyPaths`、`timeoutMinutes`、`checkpointMinutes`、`session`、`status`。信封文本由这些元数据在投递时渲染，原始正文保存在 `body`。
 
@@ -90,6 +92,7 @@ agentmsg.ps1 send -From claude -To codex -Action amend -Parent <原任务 msgId>
 | 去重 | 同一发件人、同一收件人、同一目录、同一动作、同一正文，5 分钟内重复投递直接拒单。执行失败会自动解锁；超时终态**不清除**去重锁，防止原样重发造成双跑 |
 | 限流 | 单个 Agent 每小时最多 20 条 |
 | 链路总量 | 单个 root 最多 10 条 |
+| 定向乒乓熔断 | 同一 `root` 下同一对 Agent（含单向连发与双向互发）在 5 分钟内满 4 条预警、满 6 条直接熔断拒单（`guard.pingPong*` 可调） |
 | 正文长度 | 单条正文上限 120,000 字符 |
 | 暂停 | 总线 `pause` 后所有 `send` 拒单，`resume` 恢复 |
 
@@ -162,11 +165,16 @@ agentmsg.ps1 progress -Id <msgId> -Status done -Comment "本轮交付完成"
 
 约束：只有 `running` 的消息能报；同一消息 60 秒最多 1 条，单任务最多 50 条；`Comment` 最多 200 字并自动去换行；身份按环境变量或 `-Id + -From + 收件人` 核对，冒用拒单；记录落 `state/progress/<msgId>.jsonl`，不写 ledger、不进队列。
 
-**运行中实时快照（v2.6.0 起）**：不只手报。执行器运行期间，总线约每 2 秒把执行器遥测镜像到 outbox（`status=running` 快照，含 `sessionId`、`phase`、`lastActivityAt`、`lastSummary`、`lastProgress`、`recentArtifacts`、`checkpoint`、心跳），并用 `watch -Id <msgId>`、`result -Id <msgId> -Brief` 查看；即使一次 `progress` 都没报，也能看到执行器心跳、最后工具或撰写摘要与写域内新落盘文件。
+**运行中实时快照、停滞四态诊断与运行中引导（v2.6.0 / v2.8.0）**：不只手报。执行器运行期间，总线约每 2 秒把执行器遥测镜像到 outbox（`status=running` 快照，含 `sessionId`、`phase`、`lastActivityAt`、`lastSummary`、`lastProgress`、`recentArtifacts`、`checkpoint`、`stallReason`、`stallLabel`、`activityKind`、`steersCount`、心跳），并用 `watch -Id <msgId>`、`result -Id <msgId> -Brief` 查看。运行中静默超过 `monitor.stallThresholdSeconds`（默认 90 秒）时，自动区分为 `normal` / `tool_running`（工具命令运行中）/ `awaiting_model`（等待模型响应或流停顿）/ `silent_alive`（进程存活无细粒度事件）。
 
-## 9. 排队与合并
+**需人拍板立即收口（v2.8.0）**：遇需人类拍板、授权、补材料或登录时，先报 `progress -Status waiting -Reason decision|answer|approval|external`，再立刻结束本轮并把待决选项/链接放在回复最前面，禁止在轮内空耗单轮时限。
+
+**运行中主动引导 `steer`（v2.8.0）**：`agentmsg.ps1 steer -Id <runningMsgId> -From <agent> (-Body "..." | -BodyFile <UTF8文件>) [-FallbackAmend]`。Codex 通过 `state/steer/<msgId>/` 在约 2 秒内经 `turn/steer` 注入当前运行轮次；Claude / DSH 原生不支持，不加参数诚实拒绝，加 `-FallbackAmend` 自动转为同会话排队的 `amend` 补丁。
+
+## 9. 排队、合并与失败自动暂停
 
 - 同一 `sessionKey`、同一“目标 Agent + 目录”严格串行，绝不并发 resume 撕裂上下文；不同目标 Agent 可并行。
+- **失败/越界自动暂停同会话队列（v2.8.0）**：某条消息以 `status=error`（含守护回收 `interrupted` 或 `base_drift` 阻断）或写域违规（`writeViolation=true`）收口，**且** `queue/inbox` 中仍有同一 `sessionKey` 排队单时，总线自动暂停该会话队列（记在 `state/queue-pauses.json`）防止连环翻车；若出错时后面没有排队单，则不留粘性暂停。用 `agentmsg.ps1 queue list|pause|resume|recall` 管理（`resume -Discard` 可一并撤回积压排队，撤回单记 `status=recalled` 归档）。
 - 会话空出来、正要派第一条时，总线会把仍在排队、同 root、同发件人、5 分钟内的 `followup` / `amend` 合并进这一条正文，最多 6 条；被合并的单记 `status=merged`、`mergedInto=<主单号>` 并归档。
 - 正文按时间顺序拼接，每条带“追补 N（单号，原时间）”分隔；信封多一行 `合并投递`，要求“一并处理、只回一次”。
 - 合并只发生在派单瞬间，且只并还在排队的消息；已经派出去的单不会被并回正在跑的 turn，这种情况用 `amend` 只投差分。合并窗口与条数由总线参数控制，超过正文上限的补丁不并、原样单独派。
@@ -187,7 +195,10 @@ agentmsg.ps1 progress -Id <msgId> -Status done -Comment "本轮交付完成"
 - 发给 Claude Code 的写任务必须带 `-WriteScope`；只读任务用 `-ReadOnly`。Claude Code 的只读执行器只保留 Read / Glob / Grep 三项工具，跑命令、写盘、联网、子代理与全部 MCP 均不可用。
 - Codex 在 `-ReadOnly` 下使用原生只读沙箱；写任务使用可写根限制。各端隔离强度不同，未使用原生沙箱的执行端依靠入口校验与事后审计。
 - 执行后核验 `touchedFiles`：只读单出现写入，或写任务写到 `-WriteScope` 之外，标 `writeViolation=true`。Bash 重定向、未回传改动清单的执行端记为 `writeVerification=unverified`，不误判为合规，也不直接判越界。
-- 并发红线：同一文件同一时间只允许一个写入方。跨 Agent 协作时用 `-WriteScope` / `-ReadOnly` 划清边界；共享文件先约定占用。
+- 并发红线：同一文件同一时间只允许一个写入方。跨 Agent 协作时用 `-WriteScope` / `-ReadOnly` 划清边界；共享文件可用 `-BaseFiles` 启用乐观锁。
+- **共享文件防覆盖乐观锁（v2.9.0）**：`send -BaseFiles "<文件1>;<文件2>" [-OnBaseDrift warn|block]` 在派单时记录每个文件的 SHA256 与大小，开工前二次实算核验：`warn`（默认）在信封顶部注入醒目告警要求重读磁盘最新版，outbox 标 `inputDrifted=true`；`block` 直接中止执行（`status=error`、`failedPhase=base_drift`）、清去重锁并联动暂停同会话后续排队。
+- **按产物文件反查原产出会话并发定向补丁（v2.9.0 / v2.9.1）**：`send -ForFile "<产物路径>" [-NoInheritMemory]` 优先按 `state/receipts/*.json`（兜底 outbox `touchedFiles`）反查最新产出单，未显式传 `-Action` 时自动走 `amend`，自动回填 `Parent / To / Cwd / TaskTag / WriteScope`（`send` 返回摘要同步包含 `writeScope`），自动将该文件挂入 `-BaseFiles`，并自动沿来源单及同链祖先向上继承原任务挂载的 `-MemoryFile` 硬口径记忆（显式传 `-MemoryFile` 优先覆盖，加 `-NoInheritMemory` 关闭，原文件缺失/超限时只返回 `memoryFileInheritWarning` 不阻断发单）。跨目录同名命中多条时直接报错列候选，原产出方与发件人相同时直接防呆拒绝。
+- **轻量双层项目记忆（v2.9.0）**：`send -MemoryFile "<硬口径.md>"` 显式挂载项目必守硬口径小抄（默认 UTF-8 ≤ 1024 字节，可在 `memory.maxHardBytes` 调整；超限直接拒单提示拆进按需查阅的长期笔记，绝不隐式扫目录）。长期背景、避坑日志与已完成流水放在独立 Markdown 笔记中由执行方按需查阅，永不自动注入信封。
 
 ## 12. 盲判 `-Blind`
 
@@ -208,10 +219,11 @@ agentmsg.ps1 send -From claude -To codex -Cwd C:\work\codex -Pool "<池名>" -Ta
 
 | 命令 | 用途 |
 |---|---|
-| `agentmsg.ps1 trace -Id <msgId或rootId>` | 查看整棵调用链：每条的收发方、动作、状态、depth、返工轮次、原生日志路径、改动文件，以及被合并的补丁并进了哪一单。排查“谁派给谁、卡在哪、有没有回环”先用它 |
-| `agentmsg.ps1 audit -Days 7 -OutDir <目录>` | 生成最近 N 天的协作审计摘要（Markdown）：消息表、动作与状态、耗时、改动文件、会话健康、失败单与越界写。用于周审、交接与留档 |
-| `agentmsg.ps1 doctor` | 全链路体检：守护进程与自启、三方执行通道、会话健康、日志占用、失败队列、核心状态完整性。`overall` 为 `OK` / `WARN` / `ERROR`；`WARN` 通常不影响派单，`ERROR` 应先修复再继续 |
-| `agentmsg.ps1 watch -Id <msgId>` | 运行中实时快照：会话、阶段、最近活动、最后工具或进度摘要、已落盘产物、阶段交卷状态；`result -Id <msgId> -Brief` 与 `status -Brief` 给一行白话摘要 |
+| `agentmsg.ps1 trace -Id <msgId或rootId> \| -File "<产物路径>"` | 查看整棵调用链（收发方、动作、状态、原生日志路径、改动文件、合并关系），或按产物文件反查历次产出归属、原任务记忆来源与当前磁盘哈希是否已变 |
+| `agentmsg.ps1 audit -Days 7 -OutDir <目录>` | 生成最近 N 天的协作审计摘要（Markdown）：消息表、缓存命中率、按 `TaskTag` 成本与缓存分摊、`task` vs `amend` 缓存对照、429 限流明细、会话健康、失败单与越界写（Codex 原生无美元金额不伪造，可选配置 `pricing` 另算 `estimatedCostUsd`） |
+| `agentmsg.ps1 doctor [-Bundle] [-OutDir <目录>]` | 全链路体检：守护进程与自启、三方执行通道、`bus.config.json` 合法性预检、暂停队列、会话健康、失败队列、核心状态完整性；加 `-Bundle` 一键导出剔除正文与凭据的去敏诊断 zip |
+| `agentmsg.ps1 watch -Id <msgId> [-Brief]` | 运行中实时快照：会话、阶段、最近活动、停滞四态诊断、引导计数、已落盘产物、阶段交卷状态；`result -Id <msgId> -Brief` 与 `status -Brief` 给一行白话摘要 |
+| `agentmsg.ps1 steer` / `queue` | 运行中向 Codex 注入中途引导（其他端可 `-FallbackAmend`）；查看、暂停、放行（`-Discard`）或撤回同会话排队消息 |
 
 配套命令：`status` 看心跳与队列；`wait -Id` / `result -Id` 取结果（`result` 自动附 `receiptCheck`，`-VerifyFiles` 深核验）；`sessions` 看会话账本（含 `autoNewOnNext`、`handoffDue`）；`version` 看总线版本；`pause` / `resume` 暂停与恢复派单。
 

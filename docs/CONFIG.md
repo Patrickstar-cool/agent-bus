@@ -27,7 +27,16 @@
   },
   "hubDir": null,
   "timeouts": { "dsh": 30, "claude": 90, "codex": 90 },
-  "session": { "warnTurns": 2, "autoNewTurns": 2 }
+  "session": { "warnTurns": 2, "autoNewTurns": 2 },
+  "queue": { "pauseOnFailure": true, "pauseOnWriteViolation": true },
+  "monitor": { "stallThresholdSeconds": 90 },
+  "guard": {
+    "pingPongWindowMinutes": 5,
+    "pingPongWarnCount": 4,
+    "pingPongMaxCount": 6,
+    "defaultBaseDriftPolicy": "warn"
+  },
+  "memory": { "maxHardBytes": 1024 }
 }
 ```
 
@@ -45,6 +54,17 @@
 | `timeouts.<agent>` | int | dsh 30 / 其他 90 | 单轮时限（分钟），1–240；`-TimeoutMinutes` 可临时覆盖 |
 | `session.warnTurns` | int | `2` | 同一任务同一会话跑满几批标 `health=warn`（交接阈值 40%–50% 的批次数兜底），最小 1 |
 | `session.autoNewTurns` | int | `2` | 同一任务同一会话连做满几批后，下一单总线自动换新会话并带入上一轮答复节选；`0` 关闭自动换新（退回只提醒 `-NewSession`） |
+| `queue.pauseOnFailure` | bool | `true` | 单轮以 `error` 收口且同会话仍有排队单时，是否自动暂停后续排队（必须写 JSON `true`/`false`，不要加引号） |
+| `queue.pauseOnWriteViolation` | bool | `true` | 单轮发生写域/只读违规且同会话仍有排队单时，是否自动暂停后续排队 |
+| `monitor.stallThresholdSeconds` | int | `90` | 运行中静默超过多少秒进入停滞四态诊断（最小 `10`） |
+| `guard.pingPongWindowMinutes` | int | `5` | 定向乒乓熔断滑动时间窗口（分钟，最小 `1`） |
+| `guard.pingPongWarnCount` | int | `4` | 同一 `root` 下同一对 Agent 在窗口内满几条发出预警（建议小于 `pingPongMaxCount`） |
+| `guard.pingPongMaxCount` | int | `6` | 同一 `root` 下同一对 Agent 在窗口内满几条直接拒单熔断；`0` 关闭 |
+| `guard.defaultBaseDriftPolicy` | string | `warn` | `-BaseFiles` 共享文件开工前漂移的默认策略：`warn`（信封醒目告警照常执行）或 `block`（立即中止防覆盖） |
+| `memory.maxHardBytes` | int | `1024` | `-MemoryFile` 硬口径小抄的 UTF-8 字节上限（允许 `128..16384`，建议保持 `1024` 以内） |
+| `pricing.<model>` | object | 留空 | 可选本地单价表（每百万 token 美元价：`inputPer1M` / `cacheReadPer1M` / `cacheWritePer1M` / `outputPer1M`）；配置后额外算出 `estimatedCostUsd`，不覆盖原生 `costUsd` |
+
+> **配置预检（v2.9.0 起）**：`agentmsg.ps1 doctor` 内置 `bus.config.json` 合法性预检（输出在 `config` 节点），自动检查 JSON 完整性、未知键拼写错误（`unknownKeys`）、严格布尔值、阈值冲突、目录存在性与两池防撞目录。严重错误入 `issues`（`ERROR`），拼错键/缺目录/阈值风险入 `warnings`（至少 `WARN`）。
 
 ## 3. 两个池是什么
 

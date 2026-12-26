@@ -24,5 +24,21 @@
   "session": {
     "warnTurns": 2,
     "autoNewTurns": 2
+  },
+  "queue": {
+    "pauseOnFailure": true,
+    "pauseOnWriteViolation": true
+  },
+  "monitor": {
+    "stallThresholdSeconds": 90
+  },
+  "guard": {
+    "pingPongWindowMinutes": 5,
+    "pingPongWarnCount": 4,
+    "pingPongMaxCount": 6,
+    "defaultBaseDriftPolicy": "warn"
+  },
+  "memory": {
+    "maxHardBytes": 1024
   }
 }

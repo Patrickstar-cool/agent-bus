@@ -35,19 +35,23 @@ try {
   $script:startedAt     = (Get-Date).ToString('o')
   $script:activeWorkers = @{}   # msgId -> @{ pid, sessionKey, scopeKey, to, startedAt }
   $script:mergedAway = @{}      # v2.4.0：已被合并进别条的消息文件名，本轮扫描直接跳过
+  $script:loggedPausedSessions = @{} # v2.8.0：已记过“会话队列暂停”日志的 sessionKey，避免刷屏
   $script:wasPaused     = $false
   $script:lastSweep     = (Get-Date).AddMinutes(-5)
 
   function Write-Heartbeat {
+    $pausedSessCnt = 0
+    try { $pausedSessCnt = (Read-SessionQueuePauses -AllowCorrupt).pauses.Count } catch { $pausedSessCnt = 0 }
     $hb = [ordered]@{
-      version       = $script:BusVersion
-      pid           = $PID
-      startedAt     = $script:startedAt
-      lastBeat      = (Get-Date).ToString('o')
-      intervalMs    = $IntervalMs
-      host          = $env:COMPUTERNAME
-      activeWorkers = $script:activeWorkers.Count
-      paused        = (Test-Pause)
+      version        = $script:BusVersion
+      pid            = $PID
+      startedAt      = $script:startedAt
+      lastBeat       = (Get-Date).ToString('o')
+      intervalMs     = $IntervalMs
+      host           = $env:COMPUTERNAME
+      activeWorkers  = $script:activeWorkers.Count
+      paused         = (Test-Pause)
+      pausedSessions = $pausedSessCnt
     }
     Write-JsonAtomic (Join-Bus 'state\daemon.json') $hb
   }
@@ -262,6 +266,20 @@ try {
         }
         Write-JsonAtomic (Join-BusIdPath 'queue\outbox' $id '.json') $out
         Clear-SeenDedup $req
+        # v2.8.0：异常中断回收时，若同会话还有排队指令，自动暂停防连环翻车
+        if ($script:QueuePauseOnFailure) {
+          try {
+            $recScope = Get-SessionTaskScope ([string]$req.taskTag) ([string]$req.root)
+            $recSKey = Get-SessionKey ([string]$req.from) ([string]$req.to) (Normalize-BusPath ([string]$req.cwd)) $recScope
+            $waiting = @(Get-QueuedSessionInboxItems -SessionKey $recSKey)
+            if ($waiting.Count -gt 0) {
+              $qpReason = ("上一轮 {0} 异常中断（worker_lost），已自动暂停同会话后续 {1} 条排队指令；请核查后用 queue resume 或 queue recall 处理" -f $id, $waiting.Count)
+              Set-SessionQueuePaused -SessionKey $recSKey -TriggerMsgId $id -Reason $qpReason -TriggerStatus 'error' -TriggerPhase 'worker_lost' -QueuedIds @($waiting | ForEach-Object { $_.id }) | Out-Null
+              Append-Ledger ([ordered]@{ ts = $now; event = 'queue_paused'; id = $id; sessionKey = $recSKey; queuedCount = $waiting.Count; reason = $qpReason })
+              Write-DaemonLog ("QUEUE PAUSED (recover) session={0} trigger={1} waiting={2}" -f $recSKey, $id, $waiting.Count)
+            }
+          } catch { }
+        }
       }
       if ($rec) {
         $rec | Add-Member -Force -NotePropertyName status -NotePropertyValue 'interrupted'
@@ -435,6 +453,18 @@ try {
       $scopeKey = Get-TargetScopeKey ([string]$req.to) $normCwd
       if (Test-ScopeBusy -SessionKey $sKey -ScopeKey $scopeKey) {
         continue
+      }
+
+      # v2.8.0：同会话队列暂停检查（上一轮失败/写域越界或手工暂停时，后续排队单留在 inbox 等人工确认）
+      $qPause = Get-SessionQueuePause -SessionKey $sKey
+      if ($qPause) {
+        if (-not $script:loggedPausedSessions.ContainsKey($sKey)) {
+          $script:loggedPausedSessions[$sKey] = $true
+          Write-DaemonLog ("QUEUE PAUSED hold {0}  session={1}  reason={2}" -f $id, $sKey, [string]$qPause.reason)
+        }
+        continue
+      } elseif ($script:loggedPausedSessions.ContainsKey($sKey)) {
+        $script:loggedPausedSessions.Remove($sKey)
       }
 
       $err = Test-MsgGuard $req

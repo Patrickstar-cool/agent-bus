@@ -27,7 +27,16 @@ Without this file the engine uses built-in defaults — deleting it does not bre
   },
   "hubDir": null,
   "timeouts": { "dsh": 30, "claude": 90, "codex": 90 },
-  "session": { "warnTurns": 2, "autoNewTurns": 2 }
+  "session": { "warnTurns": 2, "autoNewTurns": 2 },
+  "queue": { "pauseOnFailure": true, "pauseOnWriteViolation": true },
+  "monitor": { "stallThresholdSeconds": 90 },
+  "guard": {
+    "pingPongWindowMinutes": 5,
+    "pingPongWarnCount": 4,
+    "pingPongMaxCount": 6,
+    "defaultBaseDriftPolicy": "warn"
+  },
+  "memory": { "maxHardBytes": 1024 }
 }
 ```
 
@@ -45,6 +54,17 @@ Without this file the engine uses built-in defaults — deleting it does not bre
 | `timeouts.<agent>` | int | dsh 30 / others 90 | Per-round time limit (minutes), 1–240; `-TimeoutMinutes` overrides it temporarily |
 | `session.warnTurns` | int | `2` | Number of batches after which a task's session is marked `health=warn` (batch fallback for the 40%–50% handover threshold); minimum 1 |
 | `session.autoNewTurns` | int | `2` | After this many consecutive batches in the same task's session, the next dispatch automatically opens a new session and carries the previous reply excerpt; `0` turns auto-switch off (falls back to reminding `-NewSession`) |
+| `queue.pauseOnFailure` | bool | `true` | Auto-pause queued same-session follow-ups when a round ends with `error` (must be JSON `true`/`false`, not quoted strings) |
+| `queue.pauseOnWriteViolation` | bool | `true` | Auto-pause queued same-session follow-ups when a write-scope / read-only violation occurs |
+| `monitor.stallThresholdSeconds` | int | `90` | Silent duration (seconds) before 4-state stall diagnostics activate (minimum `10`) |
+| `guard.pingPongWindowMinutes` | int | `5` | Sliding window (minutes) for directional ping-pong circuit breaker (minimum `1`) |
+| `guard.pingPongWarnCount` | int | `4` | Messages between the same agent pair under the same `root` within the window before warning |
+| `guard.pingPongMaxCount` | int | `6` | Hard-block threshold within the window (`0` disables the breaker) |
+| `guard.defaultBaseDriftPolicy` | string | `warn` | Default `-BaseFiles` pre-execution drift policy: `warn` (envelope warning, still runs) or `block` (abort to prevent overwrite) |
+| `memory.maxHardBytes` | int | `1024` | UTF-8 byte ceiling for `-MemoryFile` hard-rules sheets (`128..16384`; keeping ≤1024 is recommended) |
+| `pricing.<model>` | object | omitted | Optional local pricing table (USD per 1M tokens: `inputPer1M`, `cacheReadPer1M`, `cacheWritePer1M`, `outputPer1M`); computes separate `estimatedCostUsd` without altering native `costUsd` |
+
+> **Config preflight (v2.9.0+)**: `agentmsg.ps1 doctor` validates `bus.config.json` under the `config` node — catching invalid JSON, misspelled unknown keys (`unknownKeys`), stringified booleans, conflicting thresholds, missing pool directories, and work/general pool collisions.
 
 > `【池】`, `｜` and `目标目录` in the first line of a body are literal keywords the engine matches — keep them in Chinese. Only the pool name and the path are yours.
 

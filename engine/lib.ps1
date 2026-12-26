@@ -4,7 +4,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-$script:BusVersion    = '2.7.0'
+$script:BusVersion    = '2.9.1'
 $script:BinDir        = $PSScriptRoot
 $script:AgentMsgPath  = Join-Path $PSScriptRoot 'agentmsg.ps1'
 
@@ -150,11 +150,62 @@ $script:FollowupMergeMaxCount = 6   # 单次最多合并几条，防止一次性
 #   可在 bus.config.json 的 session.warnTurns / session.autoNewTurns 覆盖（autoNewTurns=0 关闭自动换新）。
 $script:SessionWarnTurn    = 2
 $script:SessionAutoNewTurn = 2
+$script:QueuePauseOnFailure        = $true
+$script:QueuePauseOnWriteViolation = $true
+$script:StallThresholdSeconds      = 90
+$script:PingPongWindowMinutes      = 5
+$script:PingPongWarnCount          = 4
+$script:PingPongMaxCount           = 6
+$script:SteerMaxChars              = 8000
+$script:MemoryMaxHardBytes         = 1024
+$script:BaseDriftDefaultPolicy     = 'warn'
+$script:PricingTable               = @{}
+
+function ConvertTo-BusStrictBool {
+  param($Value, [bool]$Default)
+  if ($null -eq $Value) { return $Default }
+  if ($Value -is [bool]) { return $Value }
+  if ($Value -is [string]) {
+    $s = $Value.Trim().ToLowerInvariant()
+    if ($s -eq 'true') { return $true }
+    if ($s -eq 'false') { return $false }
+  }
+  return $Default
+}
+
 try {
   $cfgWarn = Get-BusCfgValue $script:BusConfig 'session.warnTurns' $null
   if ($null -ne $cfgWarn -and [int]$cfgWarn -ge 1) { $script:SessionWarnTurn = [int]$cfgWarn }
   $cfgAuto = Get-BusCfgValue $script:BusConfig 'session.autoNewTurns' $null
   if ($null -ne $cfgAuto -and [int]$cfgAuto -ge 0) { $script:SessionAutoNewTurn = [int]$cfgAuto }
+  $cfgQFail = Get-BusCfgValue $script:BusConfig 'queue.pauseOnFailure' $null
+  if ($null -ne $cfgQFail) { $script:QueuePauseOnFailure = ConvertTo-BusStrictBool $cfgQFail $true }
+  $cfgQViol = Get-BusCfgValue $script:BusConfig 'queue.pauseOnWriteViolation' $null
+  if ($null -ne $cfgQViol) { $script:QueuePauseOnWriteViolation = ConvertTo-BusStrictBool $cfgQViol $true }
+  $cfgStall = Get-BusCfgValue $script:BusConfig 'monitor.stallThresholdSeconds' $null
+  if ($null -ne $cfgStall -and [int]$cfgStall -ge 10) { $script:StallThresholdSeconds = [int]$cfgStall }
+  $cfgPPWin = Get-BusCfgValue $script:BusConfig 'guard.pingPongWindowMinutes' $null
+  if ($null -ne $cfgPPWin -and [int]$cfgPPWin -ge 1) { $script:PingPongWindowMinutes = [int]$cfgPPWin }
+  $cfgPPWarn = Get-BusCfgValue $script:BusConfig 'guard.pingPongWarnCount' $null
+  if ($null -ne $cfgPPWarn -and [int]$cfgPPWarn -ge 1) { $script:PingPongWarnCount = [int]$cfgPPWarn }
+  $cfgPPMax = Get-BusCfgValue $script:BusConfig 'guard.pingPongMaxCount' $null
+  if ($null -ne $cfgPPMax -and [int]$cfgPPMax -ge 0) { $script:PingPongMaxCount = [int]$cfgPPMax }
+  $cfgDriftPol = Get-BusCfgValue $script:BusConfig 'guard.defaultBaseDriftPolicy' $null
+  if ($cfgDriftPol -is [string] -and (@('warn', 'block') -contains $cfgDriftPol.Trim().ToLowerInvariant())) {
+    $script:BaseDriftDefaultPolicy = $cfgDriftPol.Trim().ToLowerInvariant()
+  }
+  $cfgMemMax = Get-BusCfgValue $script:BusConfig 'memory.maxHardBytes' $null
+  if ($null -ne $cfgMemMax -and [int]$cfgMemMax -ge 128 -and [int]$cfgMemMax -le 16384) {
+    $script:MemoryMaxHardBytes = [int]$cfgMemMax
+  }
+  $cfgPricing = Get-BusCfgValue $script:BusConfig 'pricing' $null
+  if ($cfgPricing -and ($cfgPricing -isnot [string]) -and ($cfgPricing -isnot [System.Array])) {
+    $pMap = @{}
+    foreach ($pp in $cfgPricing.PSObject.Properties) {
+      if ($pp.Value) { $pMap[$pp.Name.ToLowerInvariant()] = $pp.Value }
+    }
+    $script:PricingTable = $pMap
+  }
 } catch { }
 $script:BodyMaxChars    = 120000
 
@@ -215,7 +266,7 @@ function Ensure-BusDirs {
     @(
       'queue\inbox', 'queue\processing', 'queue\outbox', 'queue\done', 'queue\failed',
       'codex\inbox', 'codex\processing', 'codex\outbox', 'codex\done', 'codex\logs', 'codex\threads',
-      'state', 'state\msgs', 'state\roots', 'state\rate', 'state\tmp', 'state\workers', 'state\progress', 'state\receipts',
+      'state', 'state\msgs', 'state\roots', 'state\rate', 'state\tmp', 'state\workers', 'state\progress', 'state\receipts', 'state\steer',
       'logs'
     )
   }
@@ -330,7 +381,8 @@ function Get-CoreStateIntegrity {
   $checked = 0
   $coreFiles = @(
     [pscustomobject]@{ Path = (Join-Bus 'state\tasks.json'); Label = 'tasks.json' },
-    [pscustomobject]@{ Path = (Join-Bus 'state\sessions.json'); Label = 'sessions.json' }
+    [pscustomobject]@{ Path = (Join-Bus 'state\sessions.json'); Label = 'sessions.json' },
+    [pscustomobject]@{ Path = (Join-Bus 'state\queue-pauses.json'); Label = 'queue-pauses.json' }
   )
   foreach ($item in $coreFiles) {
     if (Test-Path -LiteralPath $item.Path -PathType Leaf) {
@@ -707,6 +759,1270 @@ function Clear-ReusableSession {
       legacySessions = $reg.legacySessions
     })
   } | Out-Null
+}
+
+# ---------- v2.8.0：同会话队列暂停（失败/违规熔断）与队列检索 ----------
+function Read-SessionQueuePauses {
+  param([switch]$AllowCorrupt)
+  $path = Join-Bus 'state\queue-pauses.json'
+  $read = Read-JsonFileStatus $path
+  $j = $null
+  $integrityError = $null
+  if ($read.valid) {
+    $j = $read.value
+  } elseif ($read.exists) {
+    $integrityError = ('queue-pauses.json 损坏或无法解析：' + $read.error)
+    if (-not $AllowCorrupt) {
+      throw ($integrityError + '。已拒绝写入，请修复或恢复备份，禁止自动重置。')
+    }
+  }
+  $pauses = [ordered]@{}
+  if ($j -and $j.pauses) {
+    foreach ($p in $j.pauses.PSObject.Properties) {
+      if ($p.Value) { $pauses[$p.Name] = $p.Value }
+    }
+  }
+  return @{
+    version        = $(if ($j -and $j.version) { [int]$j.version } else { 1 })
+    updatedAt      = $(if ($j) { Format-BusTimestamp $j.updatedAt } else { $null })
+    pauses         = $pauses
+    sourceExists   = [bool]$read.exists
+    integrityError = $integrityError
+  }
+}
+
+function Get-SessionQueuePause {
+  param([string]$SessionKey)
+  if ([string]::IsNullOrWhiteSpace($SessionKey)) { return $null }
+  $k = $SessionKey.Trim().ToLowerInvariant()
+  $reg = Read-SessionQueuePauses -AllowCorrupt
+  if ($reg.pauses.Contains($k)) { return $reg.pauses[$k] }
+  return $null
+}
+
+function Test-SessionQueuePaused {
+  param([string]$SessionKey)
+  return ($null -ne (Get-SessionQueuePause -SessionKey $SessionKey))
+}
+
+function Set-SessionQueuePaused {
+  param(
+    [Parameter(Mandatory = $true)][string]$SessionKey,
+    [string]$TriggerMsgId = '',
+    [string]$Reason = '',
+    [string]$TriggerStatus = 'error',
+    [string]$TriggerPhase = '',
+    [bool]$WriteViolation = $false,
+    [string[]]$QueuedIds = @(),
+    [switch]$Manual
+  )
+  $k = $SessionKey.Trim().ToLowerInvariant()
+  if ([string]::IsNullOrWhiteSpace($k)) { return $null }
+  return (Invoke-WithBusLock -LockName 'state_queue_pauses' -LockScript {
+    $reg = Read-SessionQueuePauses
+    $now = (Get-Date).ToString('o')
+    $entry = [ordered]@{
+      sessionKey     = $k
+      pausedAt       = $now
+      manual         = [bool]$Manual
+      triggerMsgId   = $(if ($TriggerMsgId) { $TriggerMsgId } else { $null })
+      triggerStatus  = $TriggerStatus
+      triggerPhase   = $(if ($TriggerPhase) { $TriggerPhase } else { $null })
+      writeViolation = [bool]$WriteViolation
+      queuedIdsAtPause = @($QueuedIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+      reason         = $(if ($Reason) { $Reason } else { '同会话队列已暂停' })
+    }
+    $reg.pauses[$k] = $entry
+    Write-JsonAtomic (Join-Bus 'state\queue-pauses.json') ([ordered]@{
+      version   = 1
+      updatedAt = $now
+      pauses    = $reg.pauses
+    })
+    return $entry
+  })
+}
+
+function Clear-SessionQueuePaused {
+  param([Parameter(Mandatory = $true)][string]$SessionKey)
+  $k = $SessionKey.Trim().ToLowerInvariant()
+  if ([string]::IsNullOrWhiteSpace($k)) { return $false }
+  return (Invoke-WithBusLock -LockName 'state_queue_pauses' -LockScript {
+    $reg = Read-SessionQueuePauses
+    $removed = $false
+    if ($reg.pauses.Contains($k)) {
+      $reg.pauses.Remove($k)
+      $removed = $true
+      Write-JsonAtomic (Join-Bus 'state\queue-pauses.json') ([ordered]@{
+        version   = 1
+        updatedAt = (Get-Date).ToString('o')
+        pauses    = $reg.pauses
+      })
+    }
+    return $removed
+  })
+}
+
+function Get-QueuedSessionInboxItems {
+  param([string]$SessionKey = '', [string]$ForAgent = '')
+  $inbox = Join-Bus 'queue\inbox'
+  if (-not (Test-Path -LiteralPath $inbox -PathType Container)) { return @() }
+  $wantKey = if (-not [string]::IsNullOrWhiteSpace($SessionKey)) { $SessionKey.Trim().ToLowerInvariant() } else { '' }
+  $wantAgent = if (-not [string]::IsNullOrWhiteSpace($ForAgent)) { $ForAgent.Trim().ToLowerInvariant() } else { '' }
+  $items = @()
+  foreach ($f in @(Get-ChildItem -LiteralPath $inbox -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime, Name)) {
+    if ($f.Name.StartsWith('.')) { continue }
+    $r = Read-JsonFile $f.FullName
+    if (-not $r -or -not $r.id) { continue }
+    $cwd2 = Normalize-BusPath ([string]$r.cwd)
+    $scope2 = Get-SessionTaskScope ([string]$r.taskTag) ([string]$r.root)
+    $k = Get-SessionKey ([string]$r.from) ([string]$r.to) $cwd2 $scope2
+    if ($wantKey -and ($k -ne $wantKey)) { continue }
+    if ($wantAgent -and ([string]$r.to -ne $wantAgent) -and ([string]$r.from -ne $wantAgent)) { continue }
+    $items += [pscustomobject]@{
+      id         = [string]$r.id
+      file       = $f.Name
+      path       = $f.FullName
+      from       = [string]$r.from
+      to         = [string]$r.to
+      action     = $(if ($r.action) { [string]$r.action } else { 'task' })
+      root       = [string]$r.root
+      parent     = [string]$r.parent
+      cwd        = $cwd2
+      taskTag    = [string]$r.taskTag
+      taskScope  = $scope2
+      sessionKey = $k
+      created    = $(if ($r.created) { Format-BusTimestamp $r.created } else { $f.LastWriteTime.ToString('o') })
+      req        = $r
+    }
+  }
+  return @($items)
+}
+
+# ---------- v2.8.0：运行中主动引导（steer） ----------
+function Get-SteerEntries {
+  param([string]$Id)
+  if (-not (Test-SafeBusId $Id)) { return @() }
+  $dir = Join-BusIdPath 'state\steer' $Id ''
+  if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return @() }
+  $out = @()
+  foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+    if ($f.Name.StartsWith('.')) { continue }
+    $j = Read-JsonFile $f.FullName
+    if ($j) { $out += $j }
+  }
+  return @($out)
+}
+
+function Add-SteerEntry {
+  param(
+    [Parameter(Mandatory = $true)][string]$Id,
+    [Parameter(Mandatory = $true)][string]$From,
+    [Parameter(Mandatory = $true)][string]$To,
+    [Parameter(Mandatory = $true)][string]$Body
+  )
+  Assert-SafeBusId $Id '消息标识' | Out-Null
+  return (Invoke-WithBusLock -LockName ('steer_' + $Id) -LockScript {
+    $dir = Join-BusIdPath 'state\steer' $Id ''
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+      New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    $existing = @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue)
+    $seq = $existing.Count + 1
+    $rand = -join (1..4 | ForEach-Object { '0123456789abcdef'[(Get-Random -Maximum 16)] })
+    $steerId = ('steer-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $rand)
+    $fileName = ('{0:D3}-{1}.json' -f $seq, $steerId)
+    $fullPath = Join-Path $dir $fileName
+    $now = (Get-Date).ToString('o')
+    $entry = [ordered]@{
+      steerId          = $steerId
+      seq              = $seq
+      msgId            = $Id
+      from             = $From
+      to               = $To
+      body             = $Body
+      createdAt        = $now
+      status           = 'pending'
+      appliedAt        = $null
+      appliedAtSeconds = $null
+      error            = $null
+    }
+    Write-JsonAtomic $fullPath $entry
+    $entry['path'] = $fullPath
+    return $entry
+  })
+}
+
+function Expire-PendingSteers {
+  param([string]$Id, [string]$Reason = '本轮已在引导注入前结束')
+  if (-not (Test-SafeBusId $Id)) { return 0 }
+  $dir = Join-BusIdPath 'state\steer' $Id ''
+  if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return 0 }
+  return (Invoke-WithBusLock -LockName ('steer_' + $Id) -LockScript {
+    $cnt = 0
+    $now = (Get-Date).ToString('o')
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+      if ($f.Name.StartsWith('.')) { continue }
+      $j = Read-JsonFile $f.FullName
+      if (-not $j) { continue }
+      if ([string]$j.status -eq 'pending') {
+        $j | Add-Member -Force -NotePropertyName status -NotePropertyValue 'expired'
+        $j | Add-Member -Force -NotePropertyName appliedAt -NotePropertyValue $now
+        $j | Add-Member -Force -NotePropertyName error -NotePropertyValue $Reason
+        Write-JsonAtomic $f.FullName $j
+        $cnt++
+      }
+    }
+    return $cnt
+  })
+}
+
+# ---------- v2.8.0：停滞四态细分 ----------
+function Get-StallDiagnostics {
+  param(
+    $LastActivityAt,
+    [string]$ActivityKind = '',
+    [datetime]$Now = (Get-Date),
+    [int]$ThresholdSeconds = 0
+  )
+  $thresh = if ($ThresholdSeconds -gt 0) { $ThresholdSeconds } else { $script:StallThresholdSeconds }
+  $silentSec = 0
+  if ($LastActivityAt) {
+    try {
+      $dt = ConvertTo-BusDateTime $LastActivityAt
+      $silentSec = [int][math]::Max(0, [math]::Round(($Now - $dt).TotalSeconds))
+    } catch { $silentSec = 0 }
+  }
+  $kind = if ([string]::IsNullOrWhiteSpace($ActivityKind)) { 'silent_alive' } else { $ActivityKind.Trim().ToLowerInvariant() }
+  $stalled = ($silentSec -ge $thresh)
+  $reason = 'normal'
+  $label = ''
+  if ($stalled) {
+    $durStr = if ($silentSec -lt 120) { ("$silentSec 秒") } else { ("$([int][math]::Floor($silentSec / 60)) 分 $($silentSec % 60) 秒") }
+    switch ($kind) {
+      'tool_running' {
+        $reason = 'tool_running'
+        $label  = "已静默 $durStr · 工具/命令仍在运行"
+      }
+      'awaiting_model' {
+        $reason = 'awaiting_model'
+        $label  = "已静默 $durStr · 正在等待模型返回（留意网关延迟或 429）"
+      }
+      'writing_reply' {
+        $reason = 'awaiting_model'
+        $label  = "已静默 $durStr · 答复输出停顿（等待模型续吐）"
+      }
+      default {
+        $reason = 'silent_alive'
+        $label  = "已静默 $durStr · 进程仍存活但无细粒度事件"
+      }
+    }
+  } else {
+    $label = switch ($kind) {
+      'tool_running'   { '工具/命令运行中' }
+      'awaiting_model' { '等待模型返回' }
+      'writing_reply'  { '撰写答复中' }
+      default          { '正常推进' }
+    }
+  }
+  return [ordered]@{
+    stallReason      = $reason
+    activityKind     = $kind
+    silentSeconds    = $silentSec
+    thresholdSeconds = $thresh
+    stalled          = $stalled
+    label            = $label
+  }
+}
+
+# ---------- v2.8.0：定向乒乓熔断 ----------
+function Get-PingPongStatus {
+  param(
+    $RootState,
+    [string]$From,
+    [string]$To,
+    [datetime]$Now = (Get-Date)
+  )
+  $win = [int]$script:PingPongWindowMinutes
+  $warnN = [int]$script:PingPongWarnCount
+  $maxN = [int]$script:PingPongMaxCount
+  $pairCount = 0
+  $sameDirCount = 0
+  if ($RootState -and $RootState.recentSends -and ($win -gt 0)) {
+    $cut = $Now.AddMinutes(-1 * $win)
+    foreach ($e in @($RootState.recentSends)) {
+      if (-not $e -or -not $e.ts) { continue }
+      $et = $null
+      try { $et = ConvertTo-BusDateTime $e.ts } catch { continue }
+      if ($et -lt $cut) { continue }
+      $ef = [string]$e.from
+      $etgt = [string]$e.to
+      if (($ef -eq $From -and $etgt -eq $To) -or ($ef -eq $To -and $etgt -eq $From)) {
+        $pairCount++
+        if ($ef -eq $From -and $etgt -eq $To) { $sameDirCount++ }
+      }
+    }
+  }
+  $tripped = (($maxN -ge 1) -and ($pairCount -ge $maxN))
+  $warn = ((-not $tripped) -and ($warnN -ge 1) -and ($pairCount -ge $warnN))
+  $msg = $null
+  if ($tripped) {
+    $msg = ("乒乓熔断拦截：{0} 与 {1} 在同一任务链最近 {2} 分钟内已连续交互 {3} 条（上限 {4} 条，同向 {5} 条）。请停下来人工确认，或把多条补丁合并为一条 amend 后再派。" -f $From, $To, $win, $pairCount, $maxN, $sameDirCount)
+  } elseif ($warn) {
+    $msg = ("乒乓预警：{0} 与 {1} 在同一任务链最近 {2} 分钟内已交互 {3} 条（满 {4} 条将触发熔断），建议合并后续补丁或等当前轮完成。" -f $From, $To, $win, $pairCount, $maxN)
+  }
+  return [ordered]@{
+    count         = $pairCount
+    sameDirCount  = $sameDirCount
+    windowMinutes = $win
+    warnCount     = $warnN
+    maxCount      = $maxN
+    warn          = $warn
+    tripped       = $tripped
+    message       = $msg
+  }
+}
+
+# ---------- v2.8.0：统一去敏函数（供 doctor -Bundle 与日志导出复用） ----------
+function Protect-BusSecrets {
+  param([string]$Text)
+  if ([string]::IsNullOrEmpty($Text)) { return $Text }
+  $t = $Text
+  $t = [regex]::Replace($t, 'sk-[A-Za-z0-9_\-]{12,}', 'sk-***')
+  $t = [regex]::Replace($t, 'gh[pousr]_[A-Za-z0-9]{20,}', 'gh*_***')
+  $t = [regex]::Replace($t, 'xox[baprs]-[A-Za-z0-9\-]{10,}', 'xox*-***')
+  $t = [regex]::Replace($t, 'AKIA[0-9A-Z]{16}', 'AKIA***')
+  $t = [regex]::Replace($t, '(?i)bearer\s+[A-Za-z0-9\._\-]{12,}', 'Bearer ***')
+  $t = [regex]::Replace($t, '(?i)("?(?:api[_-]?key|auth[_-]?token|access[_-]?token|secret|password|token)"?\s*[:=]\s*"?)([^"\s,;}{]{8,})', '$1***')
+  return $t
+}
+
+# ---------- v2.9.0：bus.config.json 合法性预检（防拼错键名或非法类型静默回退默认值） ----------
+function Test-BusJsonInt {
+  param($Value, [ref]$Parsed)
+  if ($null -eq $Value -or ($Value -is [bool]) -or ($Value -is [string])) { return $false }
+  if ($Value -is [int] -or $Value -is [long] -or $Value -is [int16] -or $Value -is [byte]) {
+    $Parsed.Value = [int]$Value
+    return $true
+  }
+  if ($Value -is [double] -or $Value -is [decimal]) {
+    $d = [double]$Value
+    if ([math]::Floor($d) -eq $d -and $d -ge [int]::MinValue -and $d -le [int]::MaxValue) {
+      $Parsed.Value = [int]$d
+      return $true
+    }
+  }
+  return $false
+}
+
+function Test-BusJsonNumber {
+  param($Value, [ref]$Parsed)
+  if ($null -eq $Value -or ($Value -is [bool]) -or ($Value -is [string])) { return $false }
+  try {
+    $d = [double]$Value
+    if (-not [double]::IsNaN($d) -and -not [double]::IsInfinity($d)) {
+      $Parsed.Value = $d
+      return $true
+    }
+  } catch { }
+  return $false
+}
+
+function Test-BusConfig {
+  param([string]$Path = $script:BusConfigFile)
+  $errors = New-Object System.Collections.Generic.List[string]
+  $warnings = New-Object System.Collections.Generic.List[string]
+  $unknownKeys = New-Object System.Collections.Generic.List[string]
+
+  $result = [ordered]@{
+    path             = $Path
+    exists           = $false
+    usingDefaults    = $false
+    valid            = $true
+    errors           = @()
+    warnings         = @()
+    unknownKeys      = @()
+    effectiveSummary = [ordered]@{
+      agents                 = @($script:Agents)
+      workPoolName           = $script:WorkPoolName
+      generalPoolName        = $script:GeneralPoolName
+      workPoolDir            = $script:WorkPoolDir
+      hubDir                 = $script:HubRoot
+      sessionWarnTurns       = $script:SessionWarnTurn
+      sessionAutoNewTurns    = $script:SessionAutoNewTurn
+      stallThresholdSeconds  = $script:StallThresholdSeconds
+      defaultBaseDriftPolicy = $script:BaseDriftDefaultPolicy
+      memoryMaxHardBytes     = $script:MemoryMaxHardBytes
+      pricingModelsCount     = $script:PricingTable.Count
+    }
+  }
+
+  if ([string]::IsNullOrWhiteSpace($Path) -or (-not (Test-Path -LiteralPath $Path -PathType Leaf))) {
+    $result.usingDefaults = $true
+    return $result
+  }
+  $result.exists = $true
+  $st = Read-JsonFileStatus $Path
+  if (-not $st.valid) {
+    $errors.Add(('bus.config.json 损坏或无法解析：' + [string]$st.error))
+    $result.valid = $false
+    $result.errors = @($errors.ToArray())
+    return $result
+  }
+  $cfg = $st.value
+  if (($null -eq $cfg) -or ($cfg -is [string]) -or ($cfg -is [System.Array]) -or ($cfg -is [ValueType])) {
+    $errors.Add('bus.config.json 顶层必须是 JSON 对象')
+    $result.valid = $false
+    $result.errors = @($errors.ToArray())
+    return $result
+  }
+
+  $checkAllowed = {
+    param($Obj, [string]$Prefix, [string[]]$Allowed)
+    if ($null -eq $Obj -or ($Obj -is [string]) -or ($Obj -is [System.Array]) -or ($Obj -is [ValueType])) { return }
+    foreach ($p in $Obj.PSObject.Properties) {
+      if ($Allowed -notcontains $p.Name) {
+        $fullKey = if ($Prefix) { "$Prefix.$($p.Name)" } else { $p.Name }
+        $unknownKeys.Add($fullKey)
+        $warnings.Add(("bus.config.json 存在未识别配置键 '{0}'（允许：{1}），该项会被忽略，请确认是否拼写错误" -f $fullKey, ($Allowed -join ' / ')))
+      }
+    }
+  }
+
+  $knownAgents = @('dsh', 'claude', 'codex')
+  & $checkAllowed $cfg '' @('version', 'agents', 'pools', 'hubDir', 'timeouts', 'session', 'queue', 'monitor', 'guard', 'memory', 'pricing')
+
+  # version
+  $verProp = $cfg.PSObject.Properties['version']
+  if ($verProp) {
+    $vInt = 0
+    if (-not (Test-BusJsonInt $verProp.Value ([ref]$vInt)) -or $vInt -ne 1) {
+      $warnings.Add(("bus.config.json 的 version 应为整数 1（当前：'{0}'）" -f [string]$verProp.Value))
+    }
+  }
+
+  # agents
+  $enabledAgents = @('dsh', 'claude', 'codex')
+  $agProp = $cfg.PSObject.Properties['agents']
+  if ($agProp) {
+    if ($null -eq $agProp.Value -or ($agProp.Value -is [string]) -or ($agProp.Value -is [ValueType])) {
+      $errors.Add('bus.config.json 的 agents 必须是非空数组（例如 ["dsh","claude","codex"]）')
+    } else {
+      $agList = @()
+      foreach ($a in @($agProp.Value)) {
+        $n = ([string]$a).Trim().ToLowerInvariant()
+        if ($knownAgents -notcontains $n) {
+          $errors.Add(("bus.config.json 的 agents 包含未知 Agent '{0}'（只允许 dsh / claude / codex）" -f [string]$a))
+        } elseif ($agList -notcontains $n) {
+          $agList += $n
+        }
+      }
+      if ($agList.Count -eq 0) { $errors.Add('bus.config.json 的 agents 不能为空数组') }
+      else { $enabledAgents = $agList }
+    }
+  }
+
+  # pools
+  $poolsProp = $cfg.PSObject.Properties['pools']
+  if ($poolsProp -and $poolsProp.Value) {
+    $pools = $poolsProp.Value
+    & $checkAllowed $pools 'pools' @('work', 'general')
+    $wName = '工作任务'; $gName = '通用任务'; $wDirNorm = ''
+    $workObj = if ($pools.PSObject.Properties['work']) { $pools.work } else { $null }
+    if ($workObj) {
+      & $checkAllowed $workObj 'pools.work' @('name', 'dir')
+      if ($workObj.PSObject.Properties['name']) {
+        $wName = [string]$workObj.name
+        if ([string]::IsNullOrWhiteSpace($wName)) { $errors.Add('bus.config.json 的 pools.work.name 不能为空') }
+      }
+      if ($workObj.PSObject.Properties['dir']) {
+        $wd = [string]$workObj.dir
+        if ([string]::IsNullOrWhiteSpace($wd)) {
+          $errors.Add('bus.config.json 的 pools.work.dir 不能为空')
+        } else {
+          $wDirNorm = Normalize-BusPath $wd
+          if (-not (Test-Path -LiteralPath $wDirNorm -PathType Container)) {
+            $warnings.Add(("bus.config.json 的 pools.work.dir 目录不存在：{0}" -f $wDirNorm))
+          }
+        }
+      }
+    }
+    $genObj = if ($pools.PSObject.Properties['general']) { $pools.general } else { $null }
+    if ($genObj) {
+      & $checkAllowed $genObj 'pools.general' @('name', 'dirs')
+      if ($genObj.PSObject.Properties['name']) {
+        $gName = [string]$genObj.name
+        if ([string]::IsNullOrWhiteSpace($gName)) { $errors.Add('bus.config.json 的 pools.general.name 不能为空') }
+      }
+      $gDirs = if ($genObj.PSObject.Properties['dirs']) { $genObj.dirs } else { $null }
+      if ($gDirs) {
+        & $checkAllowed $gDirs 'pools.general.dirs' $knownAgents
+        foreach ($ka in $knownAgents) {
+          $dp = $gDirs.PSObject.Properties[$ka]
+          if (-not $dp) { continue }
+          $gd = [string]$dp.Value
+          if ([string]::IsNullOrWhiteSpace($gd)) {
+            if ($enabledAgents -contains $ka) { $warnings.Add(("bus.config.json 的 pools.general.dirs.{0} 为空，将回退默认目录" -f $ka)) }
+            continue
+          }
+          $gdNorm = Normalize-BusPath $gd
+          if ($wDirNorm -and ($gdNorm -ieq $wDirNorm)) {
+            $errors.Add(("bus.config.json 的 pools.general.dirs.{0} 与 pools.work.dir 指向同一目录（{1}），会破坏两池隔离" -f $ka, $gdNorm))
+          }
+          if (($enabledAgents -contains $ka) -and (-not (Test-Path -LiteralPath $gdNorm -PathType Container))) {
+            $warnings.Add(("bus.config.json 的 pools.general.dirs.{0} 目录不存在：{1}" -f $ka, $gdNorm))
+          }
+        }
+      }
+    }
+    if ((-not [string]::IsNullOrWhiteSpace($wName)) -and ($wName -eq $gName)) {
+      $errors.Add(("bus.config.json 的 pools.work.name 与 pools.general.name 不能相同（均为 '{0}'）" -f $wName))
+    }
+  }
+
+  # hubDir
+  $hubProp = $cfg.PSObject.Properties['hubDir']
+  if ($hubProp -and $null -ne $hubProp.Value) {
+    if ($hubProp.Value -isnot [string]) {
+      $errors.Add('bus.config.json 的 hubDir 必须是字符串路径（或留空字符串 ""）')
+    } elseif (-not [string]::IsNullOrWhiteSpace([string]$hubProp.Value)) {
+      $hubNorm = Normalize-BusPath ([string]$hubProp.Value)
+      if (-not (Test-Path -LiteralPath $hubNorm -PathType Container)) {
+        $warnings.Add(("bus.config.json 的 hubDir 目录不存在：{0}" -f $hubNorm))
+      }
+    }
+  }
+
+  # timeouts
+  $toProp = $cfg.PSObject.Properties['timeouts']
+  if ($toProp -and $toProp.Value) {
+    & $checkAllowed $toProp.Value 'timeouts' $knownAgents
+    foreach ($ka in $knownAgents) {
+      $tp = $toProp.Value.PSObject.Properties[$ka]
+      if (-not $tp) { continue }
+      $tv = 0
+      if (-not (Test-BusJsonInt $tp.Value ([ref]$tv))) {
+        $errors.Add(("bus.config.json 的 timeouts.{0} 必须是整数（当前：'{1}'）" -f $ka, [string]$tp.Value))
+      } elseif ($tv -lt 1 -or $tv -gt $script:MaxTimeoutMinutes) {
+        $warnings.Add(("bus.config.json 的 timeouts.{0}={1} 超出允许范围（1..{2} 分钟）" -f $ka, $tv, $script:MaxTimeoutMinutes))
+      }
+    }
+  }
+
+  # session
+  $sessProp = $cfg.PSObject.Properties['session']
+  if ($sessProp -and $sessProp.Value) {
+    & $checkAllowed $sessProp.Value 'session' @('warnTurns', 'autoNewTurns')
+    $wt = $script:SessionWarnTurn; $at = $script:SessionAutoNewTurn
+    $wtProp = $sessProp.Value.PSObject.Properties['warnTurns']
+    if ($wtProp) {
+      $v = 0
+      if (-not (Test-BusJsonInt $wtProp.Value ([ref]$v)) -or $v -lt 1) {
+        $warnings.Add(("bus.config.json 的 session.warnTurns 必须是 >=1 的整数（当前：'{0}'），将回退默认值" -f [string]$wtProp.Value))
+      } else { $wt = $v }
+    }
+    $atProp = $sessProp.Value.PSObject.Properties['autoNewTurns']
+    if ($atProp) {
+      $v = 0
+      if (-not (Test-BusJsonInt $atProp.Value ([ref]$v)) -or $v -lt 0) {
+        $warnings.Add(("bus.config.json 的 session.autoNewTurns 必须是 >=0 的整数（0=关闭，当前：'{0}'），将回退默认值" -f [string]$atProp.Value))
+      } else { $at = $v }
+    }
+    if ($at -ge 1 -and $wt -gt $at) {
+      $warnings.Add(("bus.config.json 的 session.warnTurns（{0}）大于 autoNewTurns（{1}），建议 warnTurns <= autoNewTurns" -f $wt, $at))
+    }
+  }
+
+  # queue
+  $qProp = $cfg.PSObject.Properties['queue']
+  if ($qProp -and $qProp.Value) {
+    & $checkAllowed $qProp.Value 'queue' @('pauseOnFailure', 'pauseOnWriteViolation')
+    foreach ($bk in @('pauseOnFailure', 'pauseOnWriteViolation')) {
+      $bp = $qProp.Value.PSObject.Properties[$bk]
+      if ($bp -and ($bp.Value -isnot [bool])) {
+        $warnings.Add(("bus.config.json 的 queue.{0} 必须是 JSON 布尔值 true/false（当前为 {1}：'{2}'），切勿写成带引号的字符串" -f $bk, $bp.Value.GetType().Name, [string]$bp.Value))
+      }
+    }
+  }
+
+  # monitor
+  $mProp = $cfg.PSObject.Properties['monitor']
+  if ($mProp -and $mProp.Value) {
+    & $checkAllowed $mProp.Value 'monitor' @('stallThresholdSeconds')
+    $sp = $mProp.Value.PSObject.Properties['stallThresholdSeconds']
+    if ($sp) {
+      $sv = 0
+      if (-not (Test-BusJsonInt $sp.Value ([ref]$sv)) -or $sv -lt 10) {
+        $warnings.Add(("bus.config.json 的 monitor.stallThresholdSeconds 必须是 >=10 的整数（当前：'{0}'），否则会静默回退默认值 90" -f [string]$sp.Value))
+      }
+    }
+  }
+
+  # guard
+  $gProp = $cfg.PSObject.Properties['guard']
+  if ($gProp -and $gProp.Value) {
+    & $checkAllowed $gProp.Value 'guard' @('pingPongWindowMinutes', 'pingPongWarnCount', 'pingPongMaxCount', 'defaultBaseDriftPolicy')
+    $ppWarnVal = $script:PingPongWarnCount; $ppMaxVal = $script:PingPongMaxCount
+    $pwp = $gProp.Value.PSObject.Properties['pingPongWindowMinutes']
+    if ($pwp) {
+      $v = 0
+      if (-not (Test-BusJsonInt $pwp.Value ([ref]$v)) -or $v -lt 1) {
+        $warnings.Add(("bus.config.json 的 guard.pingPongWindowMinutes 必须是 >=1 的整数（当前：'{0}'）" -f [string]$pwp.Value))
+      }
+    }
+    $pwr = $gProp.Value.PSObject.Properties['pingPongWarnCount']
+    if ($pwr) {
+      $v = 0
+      if (-not (Test-BusJsonInt $pwr.Value ([ref]$v)) -or $v -lt 1) {
+        $warnings.Add(("bus.config.json 的 guard.pingPongWarnCount 必须是 >=1 的整数（当前：'{0}'）" -f [string]$pwr.Value))
+      } else { $ppWarnVal = $v }
+    }
+    $pmx = $gProp.Value.PSObject.Properties['pingPongMaxCount']
+    if ($pmx) {
+      $v = 0
+      if (-not (Test-BusJsonInt $pmx.Value ([ref]$v)) -or $v -lt 0) {
+        $warnings.Add(("bus.config.json 的 guard.pingPongMaxCount 必须是 >=0 的整数（0=关闭，当前：'{0}'）" -f [string]$pmx.Value))
+      } else { $ppMaxVal = $v }
+    }
+    if ($ppMaxVal -ge 1 -and $ppWarnVal -ge $ppMaxVal) {
+      $warnings.Add(("bus.config.json 的 guard.pingPongWarnCount（{0}）不小于 pingPongMaxCount（{1}），预警不会先于熔断触发" -f $ppWarnVal, $ppMaxVal))
+    }
+    $dp = $gProp.Value.PSObject.Properties['defaultBaseDriftPolicy']
+    if ($dp) {
+      $ds = if ($dp.Value -is [string]) { $dp.Value.Trim().ToLowerInvariant() } else { '' }
+      if (@('warn', 'block') -notcontains $ds) {
+        $warnings.Add(("bus.config.json 的 guard.defaultBaseDriftPolicy 只允许 warn / block（当前：'{0}'）" -f [string]$dp.Value))
+      }
+    }
+  }
+
+  # memory
+  $memProp = $cfg.PSObject.Properties['memory']
+  if ($memProp -and $memProp.Value) {
+    & $checkAllowed $memProp.Value 'memory' @('maxHardBytes')
+    $mhp = $memProp.Value.PSObject.Properties['maxHardBytes']
+    if ($mhp) {
+      $mv = 0
+      if (-not (Test-BusJsonInt $mhp.Value ([ref]$mv)) -or $mv -lt 128 -or $mv -gt 16384) {
+        $warnings.Add(("bus.config.json 的 memory.maxHardBytes 必须是 128..16384 的整数（当前：'{0}'）" -f [string]$mhp.Value))
+      } elseif ($mv -gt 4096) {
+        $warnings.Add(("bus.config.json 的 memory.maxHardBytes={0} 偏大，硬口径记忆建议控制在 1024 字节以内以防膨胀上下文" -f $mv))
+      }
+    }
+  }
+
+  # pricing（可选本地单价表，每百万 token 美元价）
+  $prProp = $cfg.PSObject.Properties['pricing']
+  if ($prProp -and $null -ne $prProp.Value) {
+    if (($prProp.Value -is [string]) -or ($prProp.Value -is [System.Array]) -or ($prProp.Value -is [ValueType])) {
+      $warnings.Add('bus.config.json 的 pricing 必须是对象（键为模型名，值为单价配置）')
+    } else {
+      foreach ($mp in $prProp.Value.PSObject.Properties) {
+        $mv = $mp.Value
+        if ($null -eq $mv -or ($mv -is [string]) -or ($mv -is [System.Array]) -or ($mv -is [ValueType])) {
+          $warnings.Add(("bus.config.json 的 pricing.{0} 必须是对象" -f $mp.Name))
+          continue
+        }
+        & $checkAllowed $mv ("pricing." + $mp.Name) @('inputPer1M', 'cacheReadPer1M', 'cacheWritePer1M', 'outputPer1M')
+        foreach ($pk in @('inputPer1M', 'cacheReadPer1M', 'cacheWritePer1M', 'outputPer1M')) {
+          $pp2 = $mv.PSObject.Properties[$pk]
+          if (-not $pp2) { continue }
+          $num = 0.0
+          if (-not (Test-BusJsonNumber $pp2.Value ([ref]$num)) -or $num -lt 0) {
+            $warnings.Add(("bus.config.json 的 pricing.{0}.{1} 必须是非负数字（当前：'{2}'）" -f $mp.Name, $pk, [string]$pp2.Value))
+          }
+        }
+      }
+    }
+  }
+
+  $result.errors = @($errors.ToArray())
+  $result.warnings = @($warnings.ToArray())
+  $result.unknownKeys = @($unknownKeys.ToArray())
+  $result.valid = ($errors.Count -eq 0)
+  return $result
+}
+
+# ---------- v2.9.0：共享文件防覆盖（乐观锁基线快照 + 开工前漂移核验） ----------
+function Resolve-BaseFilesSnapshot {
+  param(
+    [string[]]$Paths = @(),
+    [string]$BaseCwd = ''
+  )
+  $cwdFull = if ([string]::IsNullOrWhiteSpace($BaseCwd)) { '' } else { (Normalize-BusPath $BaseCwd).TrimEnd('\') }
+  $items = New-Object System.Collections.Generic.List[object]
+  $seen = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($raw in @($Paths)) {
+    foreach ($part in (([string]$raw) -split '[;；]')) {
+      $p = $part.Trim().Trim('"', "'")
+      if ([string]::IsNullOrWhiteSpace($p)) { continue }
+      $full = Resolve-BusRelativePath -PathText $p -BaseDir $cwdFull
+      if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        throw ("基线文件不存在（-BaseFiles）：{0}" -f $full)
+      }
+      if (-not $seen.Add($full)) { continue }
+      $fi = Get-Item -LiteralPath $full
+      $sha = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToUpperInvariant()
+      $rel = $null
+      if ($cwdFull -and $full.StartsWith($cwdFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $rel = $full.Substring($cwdFull.Length).TrimStart('\')
+      }
+      $items.Add([ordered]@{
+        path         = $full
+        relativePath = $rel
+        sha256       = $sha
+        sizeBytes    = [long]$fi.Length
+        modifiedAt   = $fi.LastWriteTime.ToString('o')
+      })
+    }
+  }
+  return @($items.ToArray())
+}
+
+function Test-BaseFilesDrift {
+  param(
+    [object[]]$BaseFiles = @(),
+    [string]$Policy = ''
+  )
+  $effPol = if (-not [string]::IsNullOrWhiteSpace($Policy)) { $Policy.Trim().ToLowerInvariant() } else { $script:BaseDriftDefaultPolicy }
+  if (@('warn', 'block') -notcontains $effPol) { $effPol = 'warn' }
+  $list = @($BaseFiles | Where-Object { $null -ne $_ })
+  $checkedItems = New-Object System.Collections.Generic.List[object]
+  $drifted = New-Object System.Collections.Generic.List[object]
+  foreach ($bf in $list) {
+    $path = [string]$bf.path
+    if ([string]::IsNullOrWhiteSpace($path)) { continue }
+    $expSha = if ($bf.sha256) { ([string]$bf.sha256).ToUpperInvariant() } else { '' }
+    $expSize = if ($null -ne $bf.sizeBytes) { [long]$bf.sizeBytes } else { $null }
+    $expMod = if ($bf.modifiedAt) { Format-BusTimestamp $bf.modifiedAt } else { $null }
+    $entry = [ordered]@{
+      path               = $path
+      relativePath       = $(if ($bf.PSObject.Properties['relativePath']) { $bf.relativePath } else { $null })
+      status             = 'ok'
+      reason             = $null
+      expectedSha256     = $expSha
+      actualSha256       = $null
+      expectedSizeBytes  = $expSize
+      actualSizeBytes    = $null
+      expectedModifiedAt = $expMod
+      actualModifiedAt   = $null
+    }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+      $entry.status = 'missing'
+      $entry.reason = '文件已删除或移动'
+      $drifted.Add($entry)
+      $checkedItems.Add($entry)
+      continue
+    }
+    try {
+      $fi = Get-Item -LiteralPath $path
+      $actSha = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToUpperInvariant()
+      $entry.actualSha256 = $actSha
+      $entry.actualSizeBytes = [long]$fi.Length
+      $entry.actualModifiedAt = $fi.LastWriteTime.ToString('o')
+      if ($expSha -and ($actSha -ne $expSha)) {
+        $entry.status = 'hash_changed'
+        $entry.reason = ('文件内容已变更（SHA256 {0}→{1}）' -f $expSha.Substring(0, [math]::Min(8, $expSha.Length)), $actSha.Substring(0, [math]::Min(8, $actSha.Length)))
+        $drifted.Add($entry)
+      }
+    } catch {
+      $entry.status = 'read_error'
+      $entry.reason = ('读取校验失败：' + $_.Exception.Message)
+      $drifted.Add($entry)
+    }
+    $checkedItems.Add($entry)
+  }
+  $driftedArr = @($drifted.ToArray())
+  $summary = $null
+  if ($driftedArr.Count -gt 0) {
+    $parts = @($driftedArr | ForEach-Object {
+      $disp = if ($_.relativePath) { [string]$_.relativePath } else { [string]$_.path }
+      ('{0}（{1}）' -f $disp, [string]$_.reason)
+    })
+    $summary = ($parts -join '；')
+  }
+  return [ordered]@{
+    checked      = ($list.Count -gt 0)
+    checkedAt    = (Get-Date).ToString('o')
+    policy       = $effPol
+    fileCount    = $checkedItems.Count
+    drifted      = ($driftedArr.Count -gt 0)
+    driftedCount = $driftedArr.Count
+    driftedFiles = $driftedArr
+    items        = @($checkedItems.ToArray())
+    summary      = $summary
+  }
+}
+
+# ---------- v2.9.0：按产物文件反查原产出会话（基于 state\receipts\*.json，兜底 outbox.touchedFiles） ----------
+function Find-FileSourceReceipt {
+  param(
+    [Parameter(Mandatory = $true)][string]$FilePath,
+    [string]$BaseCwd = '',
+    [switch]$All,
+    [bool]$IncludeOutboxFallback = $true
+  )
+  $raw = $FilePath.Trim().Trim('"', "'")
+  if ([string]::IsNullOrWhiteSpace($raw)) {
+    return [ordered]@{ found = $false; ambiguous = $false; query = $FilePath; resolvedPath = $null; latest = $null; matches = @(); candidates = @(); error = '文件路径为空' }
+  }
+  $hasSep = ($raw.IndexOf('\') -ge 0) -or ($raw.IndexOf('/') -ge 0) -or ($raw -match '^[A-Za-z]:')
+  $resolvedQuery = $null
+  if ($hasSep) {
+    $resolvedQuery = Resolve-BusRelativePath -PathText $raw -BaseDir $BaseCwd
+  } elseif (-not [string]::IsNullOrWhiteSpace($BaseCwd)) {
+    $cand = Resolve-BusRelativePath -PathText $raw -BaseDir $BaseCwd
+    if (Test-Path -LiteralPath $cand -PathType Leaf) { $resolvedQuery = $cand }
+  }
+  $leafWanted = [System.IO.Path]::GetFileName($raw)
+
+  $matches = New-Object System.Collections.Generic.List[object]
+  $seenMsg = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+  $buildMatch = {
+    param([string]$MsgId, [string]$Source, [string]$HitPath, [string]$Sha, $Size, $RecCount, [string]$Stamp, [string]$RecCwd, [string]$RecScope)
+    $mRec = Get-MsgRecord $MsgId
+    $oRec = Read-JsonFile (Join-BusIdPath 'queue\outbox' $MsgId '.json')
+    $toAgent = if ($oRec -and $oRec.to) { [string]$oRec.to } elseif ($mRec -and $mRec.to) { [string]$mRec.to } else { '' }
+    $fromAgent = if ($oRec -and $oRec.from) { [string]$oRec.from } elseif ($mRec -and $mRec.from) { [string]$mRec.from } else { '' }
+    $effCwd = if (-not [string]::IsNullOrWhiteSpace($RecCwd)) { Normalize-BusPath $RecCwd } elseif ($oRec -and $oRec.cwd) { Normalize-BusPath ([string]$oRec.cwd) } elseif ($mRec -and $mRec.cwd) { Normalize-BusPath ([string]$mRec.cwd) } else { '' }
+    $effTag = if ($oRec -and $oRec.taskTag) { [string]$oRec.taskTag } elseif ($mRec -and $mRec.taskTag) { [string]$mRec.taskTag } else { '' }
+    $effScope = if (-not [string]::IsNullOrWhiteSpace($RecScope)) { $RecScope } elseif ($oRec -and $oRec.writeScope) { [string]$oRec.writeScope } elseif ($mRec -and $mRec.writeScope) { [string]$mRec.writeScope } else { '' }
+    $effRoot = if ($oRec -and $oRec.root) { [string]$oRec.root } elseif ($mRec -and $mRec.root) { [string]$mRec.root } else { $MsgId }
+    $effStatus = if ($oRec -and $oRec.status) { [string]$oRec.status } elseif ($mRec -and $mRec.status) { [string]$mRec.status } else { '' }
+    $effSid = if ($oRec -and $oRec.sessionId) { [string]$oRec.sessionId } elseif ($mRec -and $mRec.sessionId) { [string]$mRec.sessionId } else { $null }
+    $effSKey = if ($oRec -and $oRec.PSObject.Properties['sessionKey'] -and $oRec.sessionKey) { [string]$oRec.sessionKey } else { '' }
+    $effMemFile = $null
+    $effMemSourceId = $null
+    if ($oRec -and $oRec.PSObject.Properties['memoryFile'] -and -not [string]::IsNullOrWhiteSpace([string]$oRec.memoryFile)) {
+      $effMemFile = [string]$oRec.memoryFile
+      $effMemSourceId = $MsgId
+    } elseif ($mRec -and $mRec.PSObject.Properties['memoryFile'] -and -not [string]::IsNullOrWhiteSpace([string]$mRec.memoryFile)) {
+      $effMemFile = [string]$mRec.memoryFile
+      $effMemSourceId = $MsgId
+    } else {
+      $walkVisited = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+      $null = $walkVisited.Add($MsgId)
+      $walkParent = if ($mRec -and $mRec.parent) { [string]$mRec.parent } elseif ($oRec -and $oRec.parent) { [string]$oRec.parent } else { '' }
+      $walkHops = 0
+      while (-not [string]::IsNullOrWhiteSpace($walkParent) -and ($walkHops -lt 8)) {
+        $walkHops++
+        if (-not (Test-SafeBusId $walkParent)) { break }
+        if (-not $walkVisited.Add($walkParent)) { break }
+        $pRec = Get-MsgRecord $walkParent
+        $pOut = Read-JsonFile (Join-BusIdPath 'queue\outbox' $walkParent '.json')
+        $pRoot = if ($pRec -and $pRec.root) { [string]$pRec.root } elseif ($pOut -and $pOut.root) { [string]$pOut.root } else { '' }
+        if ($effRoot -and $pRoot -and ($pRoot -ne $effRoot)) { break }
+        if ($pOut -and $pOut.PSObject.Properties['memoryFile'] -and -not [string]::IsNullOrWhiteSpace([string]$pOut.memoryFile)) {
+          $effMemFile = [string]$pOut.memoryFile
+          $effMemSourceId = $walkParent
+          break
+        }
+        if ($pRec -and $pRec.PSObject.Properties['memoryFile'] -and -not [string]::IsNullOrWhiteSpace([string]$pRec.memoryFile)) {
+          $effMemFile = [string]$pRec.memoryFile
+          $effMemSourceId = $walkParent
+          break
+        }
+        $walkParent = if ($pRec -and $pRec.parent) { [string]$pRec.parent } elseif ($pOut -and $pOut.parent) { [string]$pOut.parent } else { '' }
+      }
+    }
+    $effStamp = $Stamp
+    if ([string]::IsNullOrWhiteSpace($effStamp)) {
+      if ($oRec -and $oRec.finishedAt) { $effStamp = Format-BusTimestamp $oRec.finishedAt }
+      elseif ($mRec -and $mRec.created) { $effStamp = Format-BusTimestamp $mRec.created }
+    }
+    $sortDt = [datetime]::MinValue
+    try { if ($effStamp) { $sortDt = ConvertTo-BusDateTime $effStamp } } catch { }
+    return [pscustomobject]@{
+      msgId                 = $MsgId
+      source                = $Source
+      filePath              = (Normalize-BusPath $HitPath)
+      from                  = $fromAgent
+      to                    = $toAgent
+      action                = $(if ($oRec -and $oRec.action) { [string]$oRec.action } elseif ($mRec -and $mRec.action) { [string]$mRec.action } else { 'task' })
+      status                = $effStatus
+      root                  = $effRoot
+      cwd                   = $effCwd
+      taskTag               = $effTag
+      writeScope            = $effScope
+      sessionKey            = $effSKey
+      sessionId             = $effSid
+      memoryFile            = $effMemFile
+      memoryFileSourceMsgId = $effMemSourceId
+      generatedAt           = $effStamp
+      sha256                = $(if ($Sha) { $Sha.ToUpperInvariant() } else { $null })
+      sizeBytes             = $Size
+      recordCount           = $RecCount
+      _sortDt               = $sortDt
+    }
+  }
+
+  $matchFilePath = {
+    param([string]$CandPath)
+    if ([string]::IsNullOrWhiteSpace($CandPath)) { return $false }
+    $normCand = Normalize-BusPath $CandPath
+    if ($resolvedQuery) { return ($normCand -ieq $resolvedQuery) }
+    $candLeaf = [System.IO.Path]::GetFileName($normCand)
+    return ($candLeaf -ieq $leafWanted)
+  }
+
+  # 1. 优先扫描自动回执 state\receipts\*.json
+  $recDir = Join-Bus 'state\receipts'
+  if (Test-Path -LiteralPath $recDir -PathType Container) {
+    foreach ($rf in @(Get-ChildItem -LiteralPath $recDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+      $r = Read-JsonFile $rf.FullName
+      if (-not $r -or -not $r.msgId -or -not $r.files) { continue }
+      $mid = [string]$r.msgId
+      if (-not (Test-SafeBusId $mid)) { continue }
+      foreach ($f in @($r.files)) {
+        $fp = if ($f -is [string]) { [string]$f } else { [string]$f.path }
+        if (-not (& $matchFilePath $fp)) { continue }
+        if ($seenMsg.Add($mid)) {
+          $sha = if ($f -isnot [string] -and $f.sha256) { [string]$f.sha256 } else { '' }
+          $sz = if ($f -isnot [string] -and $null -ne $f.sizeBytes) { [long]$f.sizeBytes } else { $null }
+          $rc = if ($f -isnot [string] -and $null -ne $f.recordCount) { $f.recordCount } else { $null }
+          $matches.Add((& $buildMatch $mid 'auto_receipt' $fp $sha $sz $rc (Format-BusTimestamp $r.generatedAt) ([string]$r.cwd) ([string]$r.writeScope)))
+        }
+        break
+      }
+    }
+  }
+
+  # 2. 若自动回执无命中（或查全部历史），只读兜底扫描 queue\outbox\*.json 的 audit.touchedFiles
+  if ($IncludeOutboxFallback -and ($All -or $matches.Count -eq 0)) {
+    $obDir = Join-Bus 'queue\outbox'
+    if (Test-Path -LiteralPath $obDir -PathType Container) {
+      foreach ($of in @(Get-ChildItem -LiteralPath $obDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 300)) {
+        $o = Read-JsonFile $of.FullName
+        if (-not $o -or -not $o.id) { continue }
+        $mid = [string]$o.id
+        if (-not (Test-SafeBusId $mid)) { continue }
+        if ($seenMsg.Contains($mid)) { continue }
+        if (@('done', 'partial') -notcontains [string]$o.status) { continue }
+        if ([bool]$o.readOnly -or [bool]$o.writeViolation) { continue }
+        $tfList = @()
+        if ($o.audit -and $o.audit.touchedFiles) { $tfList = @($o.audit.touchedFiles) }
+        foreach ($tf in $tfList) {
+          $fp = [string]$tf
+          if (-not (& $matchFilePath $fp)) { continue }
+          if ($seenMsg.Add($mid)) {
+            $matches.Add((& $buildMatch $mid 'outbox_touched' $fp '' $null $null (Format-BusTimestamp $o.finishedAt) ([string]$o.cwd) ([string]$o.writeScope)))
+          }
+          break
+        }
+      }
+    }
+  }
+
+  $sorted = @($matches.ToArray() | Sort-Object -Property _sortDt -Descending)
+  $distinctPaths = @($sorted | ForEach-Object { $_.filePath } | Select-Object -Unique)
+  $cleanMatches = @($sorted | ForEach-Object {
+    [ordered]@{
+      msgId                 = $_.msgId
+      source                = $_.source
+      filePath              = $_.filePath
+      from                  = $_.from
+      to                    = $_.to
+      action                = $_.action
+      status                = $_.status
+      root                  = $_.root
+      cwd                   = $_.cwd
+      taskTag               = $_.taskTag
+      writeScope            = $_.writeScope
+      sessionKey            = $_.sessionKey
+      sessionId             = $_.sessionId
+      memoryFile            = $_.memoryFile
+      memoryFileSourceMsgId = $_.memoryFileSourceMsgId
+      generatedAt           = $_.generatedAt
+      sha256                = $_.sha256
+      sizeBytes             = $_.sizeBytes
+      recordCount           = $_.recordCount
+    }
+  })
+
+  if (($distinctPaths.Count -gt 1) -and (-not $All)) {
+    return [ordered]@{
+      found        = $false
+      ambiguous    = $true
+      query        = $FilePath
+      resolvedPath = $resolvedQuery
+      latest       = $null
+      matches      = $cleanMatches
+      candidates   = $distinctPaths
+      error        = ('文件名命中了多个不同路径，请传入更完整路径以免派错：' + ($distinctPaths -join '；'))
+    }
+  }
+
+  $latest = if ($cleanMatches.Count -gt 0) { $cleanMatches[0] } else { $null }
+  $targetPath = if ($latest) { [string]$latest.filePath } elseif ($resolvedQuery) { $resolvedQuery } else { $null }
+  $existsDisk = $false; $curSha = $null; $changedSince = $null
+  if ($targetPath -and (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
+    $existsDisk = $true
+    try {
+      $curSha = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToUpperInvariant()
+      if ($latest -and $latest.sha256) { $changedSince = ($curSha -ne ([string]$latest.sha256).ToUpperInvariant()) }
+    } catch { }
+  }
+
+  return [ordered]@{
+    found                = ($null -ne $latest)
+    ambiguous            = $false
+    query                = $FilePath
+    resolvedPath         = $targetPath
+    existsOnDisk         = $existsDisk
+    currentSha256        = $curSha
+    modifiedSinceReceipt = $changedSince
+    count                = $cleanMatches.Count
+    latest               = $latest
+    matches              = $cleanMatches
+    candidates           = $distinctPaths
+    error                = $(if ($null -eq $latest) { '未在自动回执或近期产出记录中找到该文件的来源记录' } else { $null })
+  }
+}
+
+# ---------- v2.9.0：轻量纯 Markdown 双层项目记忆（硬口径 <= 1KB 显式带入） ----------
+function Read-HardMemoryFile {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [string]$BaseCwd = '',
+    [int]$MaxBytes = 0
+  )
+  $limit = if ($MaxBytes -gt 0) { $MaxBytes } else { $script:MemoryMaxHardBytes }
+  $cwdFull = if ([string]::IsNullOrWhiteSpace($BaseCwd)) { '' } else { (Normalize-BusPath $BaseCwd).TrimEnd('\') }
+  $full = Resolve-BusRelativePath -PathText $Path -BaseDir $cwdFull
+  if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+    throw ("硬口径记忆文件不存在（-MemoryFile）：{0}" -f $full)
+  }
+  $content = (Read-TextBomless $full).Trim()
+  if ([string]::IsNullOrWhiteSpace($content)) {
+    throw ("硬口径记忆文件为空：{0}" -f $full)
+  }
+  $bytes = [System.Text.Encoding]::UTF8.GetByteCount($content)
+  if ($bytes -gt $limit) {
+    throw ("硬口径记忆文件超长（{0} 字节，上限 {1} 字节）：{2}。请保持硬口径精炼（约 300-500 汉字），将背景/踩坑细节拆分到按需查阅的长期笔记文件。" -f $bytes, $limit, $full)
+  }
+  $rel = $null
+  if ($cwdFull -and $full.StartsWith($cwdFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $rel = $full.Substring($cwdFull.Length).TrimStart('\')
+  }
+  $sha = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToUpperInvariant()
+  return [ordered]@{
+    path         = $full
+    relativePath = $rel
+    bytes        = [int]$bytes
+    chars        = [int]$content.Length
+    sha256       = $sha
+    content      = $content
+  }
+}
+
+# ---------- v2.9.0：原生日志成本、缓存命中率与 429 限流精算（零代理） ----------
+function Get-NormalizedTokenAudit {
+  param(
+    $Audit,
+    [string]$To = '',
+    [string]$ErrorText = '',
+    [string]$OutboxStatus = '',
+    $Pricing = $null
+  )
+  $pTable = if ($null -ne $Pricing) { $Pricing } else { $script:PricingTable }
+  $getP = {
+    param($Obj, [string]$Name)
+    if ($null -eq $Obj) { return $null }
+    if ($Obj -is [System.Collections.IDictionary]) {
+      if ($Obj.Contains($Name)) { return $Obj[$Name] }
+      return $null
+    }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($prop) { return $prop.Value }
+    return $null
+  }
+  $toLong = {
+    param($Val)
+    if ($null -eq $Val) { return [long]0 }
+    try { return [long]$Val } catch { return [long]0 }
+  }
+
+  $model = [string](& $getP $Audit 'model')
+  if ([string]::IsNullOrWhiteSpace($model)) { $model = $null }
+
+  $nativeCost = $null
+  $rawCost = & $getP $Audit 'costUsd'
+  if ($null -ne $rawCost) { try { $nativeCost = [double]$rawCost } catch { $nativeCost = $null } }
+
+  $hasUsage = $false
+  $usageScope = 'none'
+  [long]$inputTok = 0
+  [long]$uncachedTok = 0
+  [long]$cacheReadTok = 0
+  [long]$cacheWriteTok = 0
+  [long]$outputTok = 0
+  [long]$reasoningTok = 0
+  [long]$totalTok = 0
+  $ctxUsed = $null
+  $ctxWin = $null
+
+  $existingSummary = & $getP $Audit 'tokenSummary'
+  $rawUsage = & $getP $Audit 'usage'
+  $turnUsage = & $getP $Audit 'turnUsage'
+
+  if ($existingSummary -and (& $getP $existingSummary 'hasUsage') -eq $true) {
+    $hasUsage = $true
+    $usageScope = [string](& $getP $existingSummary 'usageScope')
+    if (-not $usageScope) { $usageScope = 'turn' }
+    $inputTok = & $toLong (& $getP $existingSummary 'inputTokens')
+    $uncachedTok = & $toLong (& $getP $existingSummary 'uncachedInputTokens')
+    $cacheReadTok = & $toLong (& $getP $existingSummary 'cacheReadTokens')
+    $cacheWriteTok = & $toLong (& $getP $existingSummary 'cacheWriteTokens')
+    $outputTok = & $toLong (& $getP $existingSummary 'outputTokens')
+    $reasoningTok = & $toLong (& $getP $existingSummary 'reasoningTokens')
+    $totalTok = & $toLong (& $getP $existingSummary 'totalTokens')
+    $ctxUsed = & $getP $existingSummary 'contextUsedTokens'
+    $ctxWin = & $getP $existingSummary 'contextWindow'
+  } elseif ($turnUsage) {
+    $hasUsage = $true
+    $usageScope = [string](& $getP $Audit 'usageScope')
+    if (-not $usageScope) { $usageScope = 'turn_delta' }
+    $inputTok = & $toLong (& $getP $turnUsage 'inputTokens')
+    $cacheReadTok = & $toLong (& $getP $turnUsage 'cachedInputTokens')
+    $cacheWriteTok = & $toLong (& $getP $turnUsage 'cacheWriteInputTokens')
+    $uncachedTok = [long][math]::Max(0, $inputTok - $cacheReadTok - $cacheWriteTok)
+    $outputTok = & $toLong (& $getP $turnUsage 'outputTokens')
+    $reasoningTok = & $toLong (& $getP $turnUsage 'reasoningOutputTokens')
+    $totalTok = & $toLong (& $getP $turnUsage 'totalTokens')
+    if ($totalTok -le 0) { $totalTok = $inputTok + $outputTok }
+  } elseif ($rawUsage) {
+    # 判断是 Claude 格式（input_tokens / cache_read_input_tokens）还是 Codex 格式（total.inputTokens / cachedInputTokens）
+    $clIn = & $getP $rawUsage 'input_tokens'
+    $cxTotal = & $getP $rawUsage 'total'
+    $cxDirectIn = & $getP $rawUsage 'inputTokens'
+    if ($null -ne $clIn) {
+      $hasUsage = $true
+      $usageScope = 'turn'
+      $uncachedTok = & $toLong $clIn
+      $cacheReadTok = & $toLong (& $getP $rawUsage 'cache_read_input_tokens')
+      $cacheWriteTok = & $toLong (& $getP $rawUsage 'cache_creation_input_tokens')
+      $inputTok = $uncachedTok + $cacheReadTok + $cacheWriteTok
+      $outputTok = & $toLong (& $getP $rawUsage 'output_tokens')
+      $outDet = & $getP $rawUsage 'output_tokens_details'
+      if ($outDet) { $reasoningTok = & $toLong (& $getP $outDet 'thinking_tokens') }
+      $totalTok = $inputTok + $outputTok
+    } elseif ($cxTotal -or ($null -ne $cxDirectIn)) {
+      $src = if ($cxTotal) { $cxTotal } else { $rawUsage }
+      $hasUsage = $true
+      $uScopeHint = [string](& $getP $Audit 'usageScope')
+      $usageScope = if ($uScopeHint) { $uScopeHint } else { 'thread_cumulative' }
+      $inputTok = & $toLong (& $getP $src 'inputTokens')
+      $cacheReadTok = & $toLong (& $getP $src 'cachedInputTokens')
+      $cacheWriteTok = & $toLong (& $getP $src 'cacheWriteInputTokens')
+      $uncachedTok = [long][math]::Max(0, $inputTok - $cacheReadTok - $cacheWriteTok)
+      $outputTok = & $toLong (& $getP $src 'outputTokens')
+      $reasoningTok = & $toLong (& $getP $src 'reasoningOutputTokens')
+      $totalTok = & $toLong (& $getP $src 'totalTokens')
+      if ($totalTok -le 0) { $totalTok = $inputTok + $outputTok }
+    }
+  }
+
+  # Codex 上下文水位（可选）
+  if ($rawUsage) {
+    $lastU = & $getP $rawUsage 'last'
+    if ($lastU -and ($null -eq $ctxUsed)) {
+      $li = & $getP $lastU 'inputTokens'
+      if ($null -ne $li) { $ctxUsed = [long]$li }
+    }
+    if ($null -eq $ctxWin) {
+      $cw = & $getP $rawUsage 'modelContextWindow'
+      if ($null -ne $cw) { $ctxWin = [long]$cw }
+    }
+  }
+
+  $hitRatio = $null
+  if ($hasUsage -and $inputTok -gt 0) {
+    $hitRatio = [math]::Round([double]$cacheReadTok / [double]$inputTok, 4)
+  }
+
+  # 可选本地估算花费（仅当 bus.config.json 显式配置了 pricing.<model> 且有 usage 时才算，与原生 costUsd 严格分离）
+  $estCost = $null
+  if ($hasUsage -and $model -and $pTable -and $pTable.Count -gt 0) {
+    $mKey = $model.ToLowerInvariant()
+    $rateRow = $null
+    if ($pTable.ContainsKey($mKey)) {
+      $rateRow = $pTable[$mKey]
+    } else {
+      foreach ($pk in $pTable.Keys) {
+        if ($mKey.StartsWith($pk, [System.StringComparison]::OrdinalIgnoreCase)) { $rateRow = $pTable[$pk]; break }
+      }
+    }
+    if ($rateRow) {
+      $rIn = 0.0; $rCr = 0.0; $rCw = 0.0; $rOut = 0.0
+      $v = & $getP $rateRow 'inputPer1M'; if ($null -ne $v) { $rIn = [double]$v }
+      $v = & $getP $rateRow 'cacheReadPer1M'; if ($null -ne $v) { $rCr = [double]$v }
+      $v = & $getP $rateRow 'cacheWritePer1M'; if ($null -ne $v) { $rCw = [double]$v }
+      $v = & $getP $rateRow 'outputPer1M'; if ($null -ne $v) { $rOut = [double]$v }
+      $estCost = [math]::Round((($uncachedTok * $rIn) + ($cacheReadTok * $rCr) + ($cacheWriteTok * $rCw) + ($outputTok * $rOut)) / 1000000.0, 6)
+    }
+  }
+
+  # 429 / 限流判定（优先 runner 细粒度遥测，兜底正则匹配 errorText）
+  $rlHit = $false; $rlCount = 0; $rlRetries = 0; $rlKind = $null; $rlDetail = $null; $rlLastAt = $null
+  $rlObj = & $getP $Audit 'rateLimit'
+  if ($rlObj) {
+    $rlHit = [bool](& $getP $rlObj 'hit')
+    $rlCount = [int](& $toLong (& $getP $rlObj 'count'))
+    $rlRetries = [int](& $toLong (& $getP $rlObj 'retries'))
+    $rlKind = & $getP $rlObj 'kind'
+    $rlDetail = & $getP $rlObj 'detail'
+    $rlLastAt = & $getP $rlObj 'lastAt'
+  } else {
+    $aRl = & $getP $Audit 'rateLimited'
+    $aHits = & $getP $Audit 'rateLimitHits'
+    $aRet = & $getP $Audit 'rateLimitRetries'
+    if ($aRl -eq $true -or ($null -ne $aHits -and [int]$aHits -gt 0)) {
+      $rlHit = $true
+      $rlCount = if ($null -ne $aHits -and [int]$aHits -gt 0) { [int]$aHits } else { 1 }
+      $rlRetries = if ($null -ne $aRet) { [int]$aRet } else { 0 }
+      $rlKind = & $getP $Audit 'rateLimitKind'
+      $rlDetail = & $getP $Audit 'rateLimitDetail'
+      $rlLastAt = & $getP $Audit 'rateLimitLastAt'
+    }
+  }
+  if ((-not $rlHit) -and (-not [string]::IsNullOrWhiteSpace($ErrorText))) {
+    if ($ErrorText -match '(?i)\b429\b|too many requests|rate[\s_-]?limit|overloaded_error|\b529\b') {
+      $rlHit = $true
+      $rlCount = 1
+      $rlKind = if ($ErrorText -match '(?i)\b529\b|overloaded') { 'overloaded_529' } else { 'http_429' }
+      $det = ($ErrorText -replace '\s+', ' ').Trim()
+      if ($det.Length -gt 180) { $det = $det.Substring(0, 180) + '…' }
+      $rlDetail = $det
+    }
+  }
+  if ($rlHit -and $rlCount -lt 1) { $rlCount = 1 }
+  if ($rlHit -and (-not $rlKind)) { $rlKind = 'http_429' }
+
+  return [ordered]@{
+    hasUsage            = $hasUsage
+    model               = $model
+    usageScope          = $usageScope
+    inputTokens         = $inputTok
+    uncachedInputTokens = $uncachedTok
+    cacheReadTokens     = $cacheReadTok
+    cacheWriteTokens    = $cacheWriteTok
+    outputTokens        = $outputTok
+    reasoningTokens     = $reasoningTok
+    totalTokens         = $totalTok
+    cacheHitRatio       = $hitRatio
+    contextUsedTokens   = $ctxUsed
+    contextWindow       = $ctxWin
+    costUsd             = $nativeCost
+    estimatedCostUsd    = $estCost
+    rateLimit           = [ordered]@{
+      hit     = $rlHit
+      count   = $rlCount
+      retries = $rlRetries
+      kind    = $(if ($rlKind) { [string]$rlKind } else { $null })
+      detail  = $(if ($rlDetail) { [string]$rlDetail } else { $null })
+      lastAt  = $(if ($rlLastAt) { Format-BusTimestamp $rlLastAt } else { $null })
+    }
+  }
 }
 
 # ---------- 账本与消息记录 ----------
@@ -2070,6 +3386,18 @@ function Test-MsgGuard {
     if ($bi.Count -eq 0) { return '盲判任务必须用 -InputFiles 记录输入文件（含 SHA256）' }
   }
 
+  # v2.9.0：基线漂移策略与硬口径记忆体积硬校验
+  if ($Req.PSObject.Properties['onBaseDrift'] -and -not [string]::IsNullOrWhiteSpace([string]$Req.onBaseDrift)) {
+    $obd = ([string]$Req.onBaseDrift).Trim().ToLowerInvariant()
+    if (@('warn', 'block') -notcontains $obd) { return ("onBaseDrift 非法（'{0}'，只允许 warn / block）" -f [string]$Req.onBaseDrift) }
+  }
+  if ($Req.PSObject.Properties['memoryHard'] -and $Req.memoryHard -and $Req.memoryHard.content) {
+    $mBytes = [System.Text.Encoding]::UTF8.GetByteCount([string]$Req.memoryHard.content)
+    if ($mBytes -gt $script:MemoryMaxHardBytes) {
+      return ("硬口径记忆内容超长（{0} 字节，上限 {1} 字节），请拆分细节至按需查阅的长期笔记" -f $mBytes, $script:MemoryMaxHardBytes)
+    }
+  }
+
   # 写域 fail-closed（v2.3.3）：非空但非法时整单拒绝，不能在 Codex runner 回落到整个 cwd
   if (-not [string]::IsNullOrWhiteSpace([string]$Req.writeScope)) {
     $wr = Resolve-WriteScope -ScopeRaw ([string]$Req.writeScope) -BaseCwd (Normalize-BusPath ([string]$Req.cwd))
@@ -2120,6 +3448,12 @@ function Test-MsgGuard {
   if ($rootState -and $rootState.msgCount) { $rootTotal = [int]$rootState.msgCount }
   if ($rootTotal -ge $script:MaxRootMsgs) {
     return "同一任务链路总交互数已达上限（$rootTotal / $($script:MaxRootMsgs)，root=$($Req.root)），请停下来人工确认"
+  }
+
+  # v2.8.0：定向乒乓熔断（短窗内同对 Agent 高频互发/连发拦截）
+  $pp = Get-PingPongStatus -RootState $rootState -From $from -To $to
+  if ($pp.tripped) {
+    return [string]$pp.message
   }
 
   $hop = @()
@@ -2232,8 +3566,11 @@ function Register-Accepted {
     $visited = @()
     $reworkMap = [ordered]@{}
     $obParents = @()
+    $recentSends = @()
     $msgCount = 0
     $created = $now
+    $ppKeepMinutes = [math]::Max(60, ($script:PingPongWindowMinutes * 2))
+    $ppCut = (Get-Date).AddMinutes(-1 * $ppKeepMinutes)
     if ($rootState) {
       if ($rootState.created) { $created = Format-BusTimestamp $rootState.created }
       if ($rootState.visited) { $visited = @(@($rootState.visited) | ForEach-Object { [string]$_ }) }
@@ -2242,6 +3579,24 @@ function Register-Accepted {
         foreach ($p in $rootState.reworkCounts.PSObject.Properties) { $reworkMap[$p.Name] = [int]$p.Value }
       }
       if ($rootState.objectionParents) { $obParents = @(@($rootState.objectionParents) | ForEach-Object { [string]$_ }) }
+      if ($rootState.recentSends) {
+        foreach ($rs in @($rootState.recentSends)) {
+          if (-not $rs -or -not $rs.ts) { continue }
+          try {
+            if ((ConvertTo-BusDateTime $rs.ts) -gt $ppCut) { $recentSends += $rs }
+          } catch { }
+        }
+      }
+    }
+    $recentSends += [ordered]@{
+      ts     = $now
+      id     = $acceptedId
+      from   = $acceptedFrom
+      to     = [string]$Req.to
+      action = $msgAction
+    }
+    if ($recentSends.Count -gt 50) {
+      $recentSends = @($recentSends | Select-Object -Last 50)
     }
     if ($msgAction -eq 'task' -and ($visited -notcontains [string]$Req.to)) {
       $visited += [string]$Req.to
@@ -2263,6 +3618,7 @@ function Register-Accepted {
       visited          = @($visited)
       reworkCounts     = $reworkMap
       objectionParents = @($obParents)
+      recentSends      = @($recentSends)
     }
     Write-JsonAtomic $rootFile $newRootState
 
@@ -2407,10 +3763,51 @@ function New-EnvelopeText {
     }
     $lines += '盲判回执 : 在 verification 里写“盲判且未读取禁读件”；如已看到禁读件，开头如实写明'
   }
+  $getReqVal = {
+    param([string]$Key)
+    if ($null -eq $Req) { return $null }
+    if ($Req -is [System.Collections.IDictionary]) {
+      if ($Req.Contains($Key)) { return $Req[$Key] }
+      return $null
+    }
+    $p = $Req.PSObject.Properties[$Key]
+    if ($p) { return $p.Value }
+    return $null
+  }
   if ($action -eq 'amend') {
     $lines += '增量补丁 : 【本条只是差分】不要重读原任务书、不要整章重写；只按下面的新增/变更要求做局部修订，其余保持原样'
     if ($Req.parent) { $lines += ('补丁针对 : ' + [string]$Req.parent) }
+    $ffVal = & $getReqVal 'forFile'
+    if ($ffVal) {
+      $lines += ('定向文件 : ' + [string]$ffVal + '（总线已按产物回执自动定位至原产出会话，请聚焦修订该文件）')
+    }
     $lines += '回执要求 : 说明这次差分改了哪些文件 / 章节，别的不用重复'
+  }
+  # v2.9.0：共享基线文件乐观锁核验提示
+  $bd = & $getReqVal 'baseDrift'
+  $bfVal = & $getReqVal 'baseFiles'
+  if ($bd -and $bd.drifted) {
+    $lines += ('基线漂移 : 【警告】派单后、开工前检测到 ' + [int]$bd.driftedCount + ' 个共享基线文件已变化！开工前必须先重新读取磁盘最新版，严禁凭旧记忆覆盖已有改动：')
+    foreach ($df in @($bd.driftedFiles)) {
+      $dName = if ($df.relativePath) { [string]$df.relativePath } else { [string]$df.path }
+      $lines += ('  - ' + $dName + ' ：' + [string]$df.reason)
+    }
+  } elseif ($bfVal -and @($bfVal).Count -gt 0) {
+    $lines += ('基线文件 : 已核验 ' + @($bfVal).Count + ' 个共享文件与派单时一致（乐观锁通过）')
+  }
+  # v2.9.0 / v2.9.1：项目硬口径（<=1KB 显式带入；-ForFile 可自动继承原任务硬口径；长期笔记按需自查）
+  $mh = & $getReqVal 'memoryHard'
+  if ($mh -and $mh.content) {
+    $mLabel = if ($mh.relativePath) { [string]$mh.relativePath } else { [string]$mh.path }
+    $inhTag = ''
+    if ([bool](& $getReqVal 'memoryFileInherited')) {
+      $inhSrc = [string](& $getReqVal 'memoryFileSourceMsgId')
+      $inhTag = if ($inhSrc) { ('自动继承自 ' + $inhSrc + '；') } else { '自动继承；' }
+    }
+    $lines += ('项目硬口径 : 来源 ' + $mLabel + '（' + $inhTag + [int]$mh.bytes + ' 字节；以下为每次开工必守口径，长期背景/避坑日志请按需自行查阅）：')
+    foreach ($mln in (([string]$mh.content) -split "`r?`n")) {
+      $lines += ('  | ' + $mln)
+    }
   }
   $mergedIds = @()
   if ($Req.mergedFrom) { $mergedIds = @(@($Req.mergedFrom) | ForEach-Object { [string]$_ } | Where-Object { $_ }) }
@@ -2422,6 +3819,7 @@ function New-EnvelopeText {
     ('转发命令 : ' + $cmdForward),
     ('异议命令 : ' + $cmdObject),
     ('进度自报 : ... agentmsg.ps1 progress -Id ' + [string]$Req.id + ' -Status working|waiting|blocked|stage|done [-Comment "一句话"]（开工/等待/阻塞/阶段交付/最终交付各报一次；stage=阶段交付≠最终完成）'),
+    '需人拍板 : 遇需人类拍板、授权、补材料或登录时，先报 progress -Status waiting -Reason decision|answer|approval|external，再立即结束本轮并把待决选项/链接放在回复最前面（禁止在轮内空等耗尽时限）',
     '回执要求 : 收口时总线会按写域最终落盘文件自动生成 receipt.json（大小/SHA256/记录数）；正文里的数字必须与落盘文件一致。如你另写 receipt.json，请在答复里单独写一行 receipt: <路径>，总线会与磁盘对照',
     '回复方式 : 直接把结果作为本次会话的最后一条答复返回（回信须标明【池】与产出路径；不要再单独发一条消息）',
     '══════════════════════════════════════════════════════════════════════════════════════════════'

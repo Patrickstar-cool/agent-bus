@@ -24,8 +24,11 @@
 
 param(
   [Parameter(Position = 0)]
-  [ValidateSet('send', 'wait', 'result', 'progress', 'inbox', 'status', 'watch', 'trace', 'audit', 'doctor', 'version', 'pause', 'resume', 'whoami', 'help', 'sessions', 'lead')]
+  [ValidateSet('send', 'wait', 'result', 'progress', 'inbox', 'status', 'watch', 'trace', 'audit', 'doctor', 'version', 'pause', 'resume', 'whoami', 'help', 'sessions', 'lead', 'queue', 'steer')]
   [string]$Command = 'status',
+
+  [Parameter(Position = 1)]
+  [string]$SubCommand,
 
   [string]$From,
   [string]$To,
@@ -38,6 +41,7 @@ param(
   [string]$Action = 'task',
   [string]$Cwd,
   [string]$TaskTag,
+  [string]$SessionKey,
   [string]$WriteScope,
   [int]$TimeoutMinutes = 0,
   [int]$CheckpointMinutes = -1,
@@ -45,6 +49,13 @@ param(
   [string]$Target,
   [string[]]$InputFiles = @(),
   [string[]]$DenyPaths = @(),
+  [string[]]$BaseFiles = @(),
+  [ValidateSet('', 'warn', 'block')]
+  [string]$OnBaseDrift = '',
+  [string]$ForFile = '',
+  [string]$File = '',
+  [string]$MemoryFile = '',
+  [switch]$NoInheritMemory,
   [string]$Agent,
   [string]$LeadReason,
   [string]$DecisionRef,
@@ -72,6 +83,9 @@ param(
   [switch]$DryRun,
   [switch]$Brief,
   [switch]$VerifyFiles,
+  [switch]$Discard,
+  [switch]$FallbackAmend,
+  [switch]$Bundle,
   [int]$IntervalSeconds = 5
 )
 
@@ -136,6 +150,16 @@ function Format-OutboxBrief {
     $lastTs = if ($R.lastActivityAt) { $R.lastActivityAt } else { $R.startedAt }
     $lastSummary = if ($R.lastSummary) { [string]$R.lastSummary } else { '等待执行器上报进度…' }
     $line = ('[运行中] {0} ｜ 阶段 {1} ｜ 会话 {2} ｜ 最近活动 {3}（{4}）｜ {5}' -f $id, $phase, $sid, (Format-BusClock $lastTs), (Get-AgeText $lastTs), $lastSummary)
+    $srProp = $R.PSObject.Properties['stallReason']
+    $slProp = $R.PSObject.Properties['stallLabel']
+    if ($srProp -and $srProp.Value -and ([string]$srProp.Value -ne 'normal')) {
+      $slTxt = if ($slProp -and $slProp.Value) { [string]$slProp.Value } else { ('停滞：' + [string]$srProp.Value) }
+      $line += (' ｜ ⚠ ' + $slTxt)
+    }
+    $scProp = $R.PSObject.Properties['steersCount']
+    if ($scProp -and $scProp.Value -and ([int]$scProp.Value -gt 0)) {
+      $line += (' ｜ 运行中引导 ' + [int]$scProp.Value + ' 条')
+    }
     $arts = @()
     if ($R.recentArtifacts) { $arts = @($R.recentArtifacts) }
     if ($arts.Count -gt 0) {
@@ -149,12 +173,13 @@ function Format-OutboxBrief {
     return $line
   }
   $label = switch ($st) {
-    'done'    { '完成' }
-    'partial' { '部分交付' }
-    'error'   { '失败' }
-    'merged'  { '已合并' }
-    'queued'  { '排队中' }
-    default   { $st }
+    'done'     { '完成' }
+    'partial'  { '部分交付' }
+    'error'    { '失败' }
+    'merged'   { '已合并' }
+    'recalled' { '已撤回' }
+    'queued'   { '排队中' }
+    default    { $st }
   }
   $dur = ''
   if ($null -ne $R.durationSeconds) {
@@ -178,6 +203,23 @@ function Format-OutboxBrief {
     if ($e.Length -gt 120) { $e = $e.Substring(0, 120) + '…' }
     $line += (' ｜ 错误：' + $e)
   }
+  $qpProp = $R.PSObject.Properties['queuePaused']
+  if ($qpProp -and [bool]$qpProp.Value) {
+    $line += ' ｜ ⚠ 同会话后续排队已自动暂停（用 queue list/resume 处理）'
+  }
+  $idProp = $R.PSObject.Properties['inputDrifted']
+  if ($idProp -and [bool]$idProp.Value) {
+    $line += ' ｜ ⚠ 共享基线文件开工前已漂移'
+  }
+  $crProp = $R.PSObject.Properties['cacheHitRatio']
+  if ($crProp -and $null -ne $crProp.Value) {
+    try { $line += (' ｜ 缓存命中 ' + [math]::Round([double]$crProp.Value * 100, 1) + '%') } catch { }
+  }
+  $rlProp = $R.PSObject.Properties['rateLimited']
+  if ($rlProp -and [bool]$rlProp.Value) {
+    $rlN = if ($R.PSObject.Properties['rateLimitHits'] -and $R.rateLimitHits) { [int]$R.rateLimitHits } else { 1 }
+    $line += (' ｜ ⚠ 限流(429×' + $rlN + ')')
+  }
   return $line
 }
 
@@ -191,6 +233,9 @@ AGENT-BUS v2 用法
           amend = 只投递“新增要求的差分”，收件方只做局部修订，不重读原文（最省 token 的追问方式）
           [-Pool "<池名>"] [-Target "<目录>"]  自动在正文最前面写【池】声明，避免标题占首行被拒
           [-Blind -InputFiles "<文件1>;<文件2>" [-DenyPaths "<禁读1>;<禁读2>"]]  盲判：强制只读 + 输入哈希 + 禁读清单
+          [-BaseFiles "<共享文件1>;<共享文件2>" [-OnBaseDrift warn|block]]  共享文件防覆盖乐观锁：派单记 SHA256，开工前二次核验（默认 warn 信封告警，block 严格拒跑）
+          [-ForFile "<产物路径>" [-NoInheritMemory]]  按产物文件自动反查原产出会话并发定向 amend（自动回填 Parent/To/Cwd/TaskTag/WriteScope，自带 BaseFiles 乐观锁，并自动继承原任务硬口径记忆）
+          [-MemoryFile "<硬口径.md>"]  显式挂载项目硬口径小抄（UTF-8 <=1024 字节，超限拒单提示拆分至按需查阅的长期笔记）
           TaskTag = 任务身份：同一任务跨天复用时写同一个标签；不写则用消息链 root 区分任务
           TimeoutMinutes = 本轮执行时限（分钟，1..240）；不写按收件方默认 codex/claude 90、dsh 30。
                            到时限前留出收尾窗口（10%，最少 60 秒），总线会要求执行方立即交卷；超时记 partial 并回传 touchedFiles
@@ -209,9 +254,16 @@ AGENT-BUS v2 用法
   progress -Id <msgId> -Status working|waiting|blocked|stage|done
            [-Reason approval|answer|decision|tool|external|split|other] [-Comment "一句话"]
            接单 Agent 自报进度；stage=阶段交付（≠最终完成），done=本轮最终交付；看板显示最新一条与时间线（60 秒 1 条、单任务 50 条）
-  trace   -Id <msgId或rootId>     查看整条调用链、返工轮次、原生日志路径与改动文件
-  audit   [-Days 7] [-OutDir "<目录>"]  生成多 Agent 协作审计摘要（指定 OutDir 输出 Markdown 报告）
-  doctor                         全链路体检（守护/自启/三端通道/会话健康/日志占用）
+  steer   -Id <runningMsgId> (-Body "文本" | -BodyFile <UTF8文件>) [-From <agent>] [-FallbackAmend]
+           向正在运行的 Codex 任务注入运行中引导（约 2 秒内经 turn/steer 生效，不打断当前步骤）；Claude/DSH 原生不支持，可加 -FallbackAmend 自动转为排队 amend
+  queue   list [-For <agent>] [-SessionKey <key>] [-Brief]
+          pause  (-SessionKey <key> | -Id <msgId>) [-Comment "原因"]
+          resume (-SessionKey <key> | -Id <msgId>) [-Discard]
+          recall -Id <queuedMsgId> [-Comment "原因"]
+          管理同会话排队与失败自动暂停队列（上轮失败/写域越界且有后续排队时自动暂停；resume 恢复，-Discard 同时撤回排队项，recall 撤回单条未开跑消息）
+  trace   -Id <msgId或rootId> | -File "<产物路径>"  查看整条调用链，或按产物文件反查历次产出归属
+  audit   [-Days 7] [-OutDir "<目录>"]  生成多 Agent 协作审计摘要（含缓存命中率、按 TaskTag 成本分摊、429 限流统计）
+  doctor  [-Bundle] [-OutDir "<目录>"]  全链路体检（含 bus.config.json 合法性预检；-Bundle 一键打包去敏诊断 zip）
   version                        输出总线单一事实源版本号（取自 lib.ps1）
   status  [-Brief]               快速看守护心跳、队列积压与最近 5 条（-Brief 人读摘要）
   inbox   [-For <agent>] [-Limit 10]   查看发给某 Agent 的最近已完成回包
@@ -247,6 +299,11 @@ function Resolve-CallerSession {
 }
 
 function Try-WakeDaemon {
+  # 使用 AGENT_BUS_HOME 指向非默认沙箱目录时，不触发全局计划任务（避免干扰主守护并空等）
+  if (-not [string]::IsNullOrWhiteSpace($env:AGENT_BUS_HOME)) {
+    $defaultRoot = Split-Path -Parent $PSScriptRoot
+    if ((Normalize-BusPath $env:AGENT_BUS_HOME) -ine (Normalize-BusPath $defaultRoot)) { return $false }
+  }
   # 尝试通过计划任务唤醒看门狗；它会在心跳卡死时先受控重启旧守护。
   try {
     $null = & schtasks.exe /Run /TN 'AGENT-BUS-Daemon' 2>$null
@@ -300,6 +357,13 @@ function Get-SendDryRunPreview {
     }
   }
 
+  $qPause = Get-SessionQueuePause -SessionKey $sKey
+  $ppPreview = $null
+  try {
+    $rsPrev = Read-JsonFile (Join-BusIdPath 'state\roots' ([string]$Req.root) '.json')
+    $ppPreview = Get-PingPongStatus -RootState $rsPrev -From ([string]$Req.from) -To ([string]$Req.to)
+  } catch { $ppPreview = $null }
+
   $preview = [ordered]@{
     dryRun             = $true
     note               = '预演结果：没有写入队列、没有派单、没有占用单号'
@@ -317,6 +381,9 @@ function Get-SendDryRunPreview {
     autoHandoffOnDeliver = $previewAutoNew
     handoffReason      = $(if ($previewAutoNew) { [string]$handoffDec.reason } else { $null })
     nextSessionBatch   = $previewBatch
+    sessionQueuePaused = ($null -ne $qPause)
+    sessionQueuePauseReason = $(if ($qPause) { [string]$qPause.reason } else { $null })
+    pingPong           = $ppPreview
     queuedSameSession  = $queued
     estimatedTurns     = (1 + $queued)
     bodyChars          = $bodyChars
@@ -326,26 +393,113 @@ function Get-SendDryRunPreview {
     checkpointMinutes  = $(if ($Req.checkpointMinutes) { [int]$Req.checkpointMinutes } else { 0 })
     readOnly           = [bool]$Req.readOnly
     writeScope         = [string]$Req.writeScope
+    baseFilesCount     = $(if ($Req.baseFiles) { @($Req.baseFiles).Count } else { 0 })
+    baseFiles          = $(if ($Req.baseFiles) { @($Req.baseFiles) } else { @() })
+    onBaseDrift        = $(if ($Req.onBaseDrift) { [string]$Req.onBaseDrift } else { $script:BaseDriftDefaultPolicy })
+    forFile                  = $(if ($Req.forFile) { [string]$Req.forFile } else { $null })
+    memoryFile               = $(if ($Req.memoryFile) { [string]$Req.memoryFile } else { $null })
+    memoryBytes              = $(if ($Req.memoryHard) { [int]$Req.memoryHard.bytes } else { 0 })
+    memoryFileInherited      = [bool]$Req.memoryFileInherited
+    memoryFileSourceMsgId    = $(if ($Req.memoryFileSourceMsgId) { [string]$Req.memoryFileSourceMsgId } else { $null })
+    memoryFileInheritWarning = $(if ($Req.memoryFileInheritWarning) { [string]$Req.memoryFileInheritWarning } else { $null })
     mergeableInQueue   = @($mergeCandidates)
     mergeWindowMinutes = $script:FollowupMergeMinutes
     brief              = $Brief
   }
   $hints = @()
   if ($GuardError) { $hints += '按现状发会被拒单（见 guardError），先改再发。' }
+  if ($qPause) { $hints += ('注意：目标会话队列当前处于暂停状态（' + [string]$qPause.reason + '），发出后会留在 queue\inbox 等 queue resume 才派发。') }
+  if ($ppPreview -and $ppPreview.warn) { $hints += [string]$ppPreview.message }
   if ($queued -gt 0) { $hints += ("目标会话现有 $queued 条在队/在跑，本条发出去会排在后面（预计第 " + (1 + $queued) + " 轮）。") }
   if ($mergeCandidates.Count -gt 0) { $hints += ("队里已有同链补丁 " + $mergeCandidates.Count + " 条，本条会与它们合并成一轮。") }
   if ($Req.checkpointMinutes -and ([int]$Req.checkpointMinutes -ge 1)) { $hints += ("阶段交卷：开工后约第 " + [int]$Req.checkpointMinutes + " 分钟先交一版（progress -Status stage），Codex 会收到中途提醒；再继续做到最终完成。") }
   if ($previewAutoNew) { $hints += ("会话交接：已到 40%–50% 阈值（" + [string]$handoffDec.reason + "），本条交付时总线会自动换新会话并带入上一会话答复节选，无需 -NewSession。") }
   elseif ($previewLastTurn) { $hints += "会话交接：本条是本会话最后一轮，信封会要求对方写清「交接三样」；下一单总线自动换新会话。" }
   if ($Brief -and $Brief.incomplete) { $hints += [string]$Brief.hint }
+  if ($Req.forFile) { $hints += ("按产物文件反查定向补丁：" + [string]$Req.forFile + " → 原产出会话 " + [string]$Req.to + "（parent=" + [string]$Req.parent + "），并已自动挂入基线文件防覆盖。") }
+  if ($Req.memoryHard) {
+    if ([bool]$Req.memoryFileInherited) {
+      $hints += ("已自动继承原任务硬口径记忆（来自 " + [string]$Req.memoryFileSourceMsgId + "，" + [int]$Req.memoryHard.bytes + " 字节，上限 " + $script:MemoryMaxHardBytes + " 字节）。")
+    } else {
+      $hints += ("已挂载硬口径记忆 " + [int]$Req.memoryHard.bytes + " 字节（上限 " + $script:MemoryMaxHardBytes + " 字节）。")
+    }
+  }
+  if ($Req.memoryFileInheritWarning) {
+    $hints += [string]$Req.memoryFileInheritWarning
+  }
   if ($hints.Count -gt 0) { $preview.hint = ($hints -join ' ') }
   return $preview
 }
 
 function Invoke-Send {
+  param([bool]$ActionExplicit = $false)
   Ensure-BusDirs -InboxOnly
 
   $fromAgent = Resolve-AgentIdentity
+
+  # v2.9.0 / v2.9.1：按产物文件反查原产出会话并发定向补丁（-ForFile）
+  $resolvedForFile = $null
+  $forFileSourceInfo = $null
+  $effectiveBaseFiles = @($BaseFiles)
+  $inheritedMemoryCandidate = $null
+  $inheritedMemorySourceId = $null
+  if (-not [string]::IsNullOrWhiteSpace($ForFile)) {
+    $srcHit = Find-FileSourceReceipt -FilePath $ForFile -BaseCwd $Cwd
+    if ($srcHit.ambiguous) { throw $srcHit.error }
+    if (-not $srcHit.found -or (-not $srcHit.latest)) {
+      throw ("-ForFile 反查失败：{0}（目标：{1}）。请确认该文件曾由总线写域产出，或手工指定 -To / -Parent / -Cwd。" -f [string]$srcHit.error, $ForFile)
+    }
+    $hit = $srcHit.latest
+    $resolvedForFile = [string]$hit.filePath
+    $forFileSourceInfo = [ordered]@{
+      sourceMsgId           = [string]$hit.msgId
+      sourceKind            = [string]$hit.source
+      producer              = [string]$hit.to
+      taskTag               = [string]$hit.taskTag
+      generatedAt           = [string]$hit.generatedAt
+      modifiedSinceReceipt  = $srcHit.modifiedSinceReceipt
+      memoryFile            = $hit.memoryFile
+      memoryFileSourceMsgId = $hit.memoryFileSourceMsgId
+    }
+    if ([string]::IsNullOrWhiteSpace($MemoryFile) -and (-not $NoInheritMemory) -and (-not [string]::IsNullOrWhiteSpace([string]$hit.memoryFile))) {
+      $inheritedMemoryCandidate = [string]$hit.memoryFile
+      $inheritedMemorySourceId = if ($hit.memoryFileSourceMsgId) { [string]$hit.memoryFileSourceMsgId } else { [string]$hit.msgId }
+    }
+    if ([string]::IsNullOrWhiteSpace($hit.to)) {
+      throw ("-ForFile 命中的来源单 {0} 缺少收件人信息，请手工指定 -To。" -f [string]$hit.msgId)
+    }
+    if ([string]$hit.to -eq $fromAgent) {
+      throw ("该文件最后由 '{0}' 自己产出（{1}），不能通过总线派给自己；如需复核请显式指定另一方 -To。" -f $fromAgent, [string]$hit.msgId)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($To) -and ($To -ne [string]$hit.to)) {
+      throw ("参数冲突：-ForFile 反查原产出方为 '{0}'（{1}），与显式传入的 -To '{2}' 不一致。" -f [string]$hit.to, [string]$hit.msgId, $To)
+    }
+    $To = [string]$hit.to
+    if (-not [string]::IsNullOrWhiteSpace($Cwd) -and (-not [string]::IsNullOrWhiteSpace([string]$hit.cwd))) {
+      if ((Normalize-BusPath $Cwd) -ine (Normalize-BusPath ([string]$hit.cwd))) {
+        throw ("参数冲突：-ForFile 反查原工作目录为 '{0}'，与显式传入的 -Cwd '{1}' 不一致。" -f [string]$hit.cwd, (Normalize-BusPath $Cwd))
+      }
+    } elseif (-not [string]::IsNullOrWhiteSpace([string]$hit.cwd)) {
+      $Cwd = [string]$hit.cwd
+    }
+    if ([string]::IsNullOrWhiteSpace($Parent)) { $Parent = [string]$hit.msgId }
+    if ([string]::IsNullOrWhiteSpace($TaskTag) -and (-not [string]::IsNullOrWhiteSpace([string]$hit.taskTag))) {
+      $TaskTag = [string]$hit.taskTag
+    }
+    if ((-not $ActionExplicit) -and ($Action -eq 'task')) { $Action = 'amend' }
+    if ([string]::IsNullOrWhiteSpace($WriteScope) -and (-not $ReadOnly) -and (-not $Blind)) {
+      if (-not [string]::IsNullOrWhiteSpace([string]$hit.writeScope)) {
+        $WriteScope = [string]$hit.writeScope
+      } else {
+        $fileDir = Split-Path -Parent $resolvedForFile
+        if ($fileDir -and (Test-NormalizedPathWithinBase $fileDir $Cwd)) { $WriteScope = $fileDir }
+      }
+    }
+    if (Test-Path -LiteralPath $resolvedForFile -PathType Leaf) {
+      $effectiveBaseFiles += $resolvedForFile
+    }
+  }
+
   if (-not $To) { throw "缺少 -To（当前配置：$script:AgentsHint）" }
   if ($script:Agents -notcontains $To) { throw "未知接收方 '$To'（当前配置只允许 $script:AgentsHint）" }
   if ($fromAgent -eq $To) { throw "不能发给自己（from=$fromAgent to=$To）" }
@@ -402,6 +556,31 @@ function Invoke-Send {
       foreach ($one in ([string]$d -split '[;；]')) {
         if (-not [string]::IsNullOrWhiteSpace($one)) { $denyList += $one.Trim() }
       }
+    }
+  }
+
+  # v2.9.0 / v2.9.1：共享基线文件快照（-BaseFiles）与硬口径记忆文件（-MemoryFile，支持 -ForFile 自动继承）
+  $baseFileSnapshots = @()
+  if (@($effectiveBaseFiles).Count -gt 0) {
+    $baseFileSnapshots = @(Resolve-BaseFilesSnapshot -Paths $effectiveBaseFiles -BaseCwd $normCwd)
+  }
+  $effDriftPolicy = if (-not [string]::IsNullOrWhiteSpace($OnBaseDrift)) { $OnBaseDrift.Trim().ToLowerInvariant() } else { $script:BaseDriftDefaultPolicy }
+  $memoryHardObj = $null
+  $memoryFilePath = $null
+  $memoryFileInherited = $false
+  $memoryFileSourceMsgId = $null
+  $memoryFileInheritWarning = $null
+  if (-not [string]::IsNullOrWhiteSpace($MemoryFile)) {
+    $memoryHardObj = Read-HardMemoryFile -Path $MemoryFile -BaseCwd $normCwd
+    $memoryFilePath = [string]$memoryHardObj.path
+  } elseif (-not [string]::IsNullOrWhiteSpace($inheritedMemoryCandidate)) {
+    try {
+      $memoryHardObj = Read-HardMemoryFile -Path $inheritedMemoryCandidate -BaseCwd $normCwd
+      $memoryFilePath = [string]$memoryHardObj.path
+      $memoryFileInherited = $true
+      $memoryFileSourceMsgId = $inheritedMemorySourceId
+    } catch {
+      $memoryFileInheritWarning = ("原任务（{0}）曾挂载硬口径记忆 {1}，但当前未能自动继承（{2}）；如需继续沿用请显式传 -MemoryFile。" -f $inheritedMemorySourceId, $inheritedMemoryCandidate, $_.Exception.Message)
     }
   }
 
@@ -489,6 +668,14 @@ function Invoke-Send {
     blind                  = [bool]$Blind
     blindInputs            = @($blindInputs)
     denyPaths              = @($denyList)
+    baseFiles              = @($baseFileSnapshots)
+    onBaseDrift            = $effDriftPolicy
+    forFile                  = $resolvedForFile
+    memoryFile               = $memoryFilePath
+    memoryHard               = $memoryHardObj
+    memoryFileInherited      = $memoryFileInherited
+    memoryFileSourceMsgId    = $memoryFileSourceMsgId
+    memoryFileInheritWarning = $memoryFileInheritWarning
     leadWarning            = $leadWarning
     callerSession          = $callerSid
     session                = $(if ($NewSession) { 'new' } else { 'reuse' })
@@ -541,6 +728,13 @@ function Invoke-Send {
 
   # 预查复用会话健康状态（任务级键，v2.2.0）
   $sKey = Get-SessionKey $fromAgent $To $normCwd $taskScope
+  $qPauseSend = Get-SessionQueuePause -SessionKey $sKey
+  $ppSendWarn = $null
+  try {
+    $rsSend = Read-JsonFile (Join-BusIdPath 'state\roots' $rootId '.json')
+    $ppSend = Get-PingPongStatus -RootState $rsSend -From $fromAgent -To $To
+    if ($ppSend -and $ppSend.warn) { $ppSendWarn = [string]$ppSend.message }
+  } catch { }
   $prevSess = if (-not $NewSession) { Get-ReusableSession $sKey } else { $null }
   $preWarn = $null
   $autoPending = $false
@@ -573,13 +767,23 @@ function Invoke-Send {
     pool                   = $Pool
     target                 = $Target
     readOnly               = $isReadOnly
+    writeScope             = [string]$WriteScope
     blind                  = [bool]$Blind
     blindInputCount        = @($blindInputs).Count
     denyPathCount          = @($denyList).Count
+    baseFileCount          = @($baseFileSnapshots).Count
+    onBaseDrift            = $effDriftPolicy
+    forFile                = $resolvedForFile
+    forFileSource          = $forFileSourceInfo
+    memoryFile             = $memoryFilePath
+    memoryBytes            = $(if ($memoryHardObj) { [int]$memoryHardObj.bytes } else { 0 })
+    memoryFileInherited    = $memoryFileInherited
+    memoryFileSourceMsgId  = $memoryFileSourceMsgId
     leadMismatchWarning    = $leadWarning
     sessionKey             = $sKey
     session                = $(if ($NewSession) { 'new' } else { 'reuse' })
     autoHandoffPending     = [bool]$autoPending
+    sessionQueuePaused     = ($null -ne $qPauseSend)
     timeoutMinutes         = (Resolve-TaskTimeout -Req $req)
     checkpointMinutes      = [int]$req.checkpointMinutes
     briefScore             = [int]$brief.score
@@ -590,7 +794,10 @@ function Invoke-Send {
     status                 = 'queued'
   }
   if ($preWarn) { $summary.sessionHealthWarning = $preWarn }
+  if ($qPauseSend) { $summary.queuePauseWarning = ('目标会话队列当前已暂停（' + [string]$qPauseSend.reason + '），本条已入队但不会自动派发，需用 queue resume 放行') }
+  if ($ppSendWarn) { $summary.pingPongWarning = $ppSendWarn }
   if ($brief -and $brief.incomplete) { $summary.briefWarning = [string]$brief.hint }
+  if ($memoryFileInheritWarning) { $summary.memoryFileInheritWarning = $memoryFileInheritWarning }
   if ($autoDeclared) {
     $summary.poolWarning = "注意：正文首行未声明「【池】…｜目标目录 <路径>」，v2.0.2 已自动补齐【自动补声明】并记入审计（后续切换硬拒后将直接拒单）。"
   }
@@ -725,6 +932,7 @@ function Invoke-Watch {
         $view | Add-Member -Force -NotePropertyName msgId -NotePropertyValue $Id
       }
       $keyParts = @($st, [string]$view.phase, [string]$view.sessionId, [string]$view.lastActivityAt, [string]$view.lastSummary,
+                    [string]$view.stallReason, [string]$view.steersCount,
                     [string]$view.lastArtifactAt, $(if ($view.checkpoint) { [string]$view.checkpoint.due }, ''),
                     $(if ($view.checkpoint) { [string]$view.checkpoint.stageReported }, ''),
                     $(if ($view.receiptCheck) { [string]$view.receiptCheck.verdict }, ''))
@@ -739,6 +947,11 @@ function Invoke-Watch {
           $slim = [ordered]@{
             ts = (Get-Date).ToString('o'); status = $st; phase = [string]$view.phase; sessionId = [string]$view.sessionId
             lastActivityAt = [string]$view.lastActivityAt; lastSummary = [string]$view.lastSummary
+            activityKind = $(if ($view.PSObject.Properties['activityKind']) { [string]$view.activityKind } else { $null })
+            stallReason = $(if ($view.PSObject.Properties['stallReason']) { [string]$view.stallReason } else { $null })
+            stallLabel = $(if ($view.PSObject.Properties['stallLabel']) { [string]$view.stallLabel } else { $null })
+            silentSeconds = $(if ($view.PSObject.Properties['silentSeconds']) { $view.silentSeconds } else { $null })
+            steersCount = $(if ($view.PSObject.Properties['steersCount']) { [int]$view.steersCount } else { 0 })
             lastArtifactAt = [string]$view.lastArtifactAt; recentArtifacts = $recentArts
             checkpoint = $view.checkpoint; receiptCheckVerdict = $(if ($view.receiptCheck) { [string]$view.receiptCheck.verdict } else { $null })
           }
@@ -761,6 +974,346 @@ function Invoke-Watch {
     $finalSt = if ($seenAny) { [string]((Read-JsonFile $outPath).status) } else { 'pending' }
     if ($Brief) { Write-Output ('— watch 到时（' + $totalSeconds + ' 秒），当前状态：' + $finalSt + ' —') }
   }
+}
+
+# ============ queue（v2.8.0：同会话队列暂停/恢复/单条撤回） ============
+function Resolve-QueueSessionKeyArg {
+  if (-not [string]::IsNullOrWhiteSpace($SessionKey)) { return $SessionKey.Trim().ToLowerInvariant() }
+  if (-not [string]::IsNullOrWhiteSpace($Id)) {
+    Assert-SafeBusId $Id '消息标识' | Out-Null
+    $out = Read-JsonFile (Join-BusIdPath 'queue\outbox' $Id '.json')
+    if ($out -and $out.PSObject.Properties['sessionKey'] -and $out.sessionKey) {
+      return ([string]$out.sessionKey).Trim().ToLowerInvariant()
+    }
+    $rec = Get-MsgRecord $Id
+    if (-not $rec) { $rec = Read-JsonFile (Join-BusIdPath 'queue\inbox' $Id '.json') }
+    if ($rec) {
+      $sc = Get-SessionTaskScope ([string]$rec.taskTag) ([string]$rec.root)
+      return (Get-SessionKey ([string]$rec.from) ([string]$rec.to) (Normalize-BusPath ([string]$rec.cwd)) $sc)
+    }
+    throw "找不到消息 '$Id'，无法解析对应 sessionKey"
+  }
+  throw '缺少 -SessionKey "<会话键>" 或 -Id <msgId>'
+}
+
+function Invoke-RecallInboxItem {
+  param([string]$MsgId, [string]$ReasonText = '')
+  Assert-SafeBusId $MsgId '消息标识' | Out-Null
+  $inboxPath = Join-BusIdPath 'queue\inbox' $MsgId '.json'
+  if (-not (Test-Path -LiteralPath $inboxPath -PathType Leaf)) {
+    if (Test-Path -LiteralPath (Join-BusIdPath 'queue\processing' $MsgId '.json') -PathType Leaf) {
+      throw "消息 $MsgId 已经在运行中（queue\processing），无法撤回；如需运行中调整请用 steer（Codex）或等本轮结束后发 amend"
+    }
+    $outEx = Read-JsonFile (Join-BusIdPath 'queue\outbox' $MsgId '.json')
+    if ($outEx) { throw ("消息 $MsgId 当前状态为 '" + [string]$outEx.status + "'，不在 queue\inbox 中，无法撤回") }
+    throw "queue\inbox 中找不到待派发消息 $MsgId"
+  }
+  $req = Read-JsonFile $inboxPath
+  $donePath = Join-BusIdPath 'queue\done' $MsgId '.json'
+  try {
+    Move-Item -LiteralPath $inboxPath -Destination $donePath -Force -ErrorAction Stop
+  } catch {
+    throw ("撤回失败（可能已被守护领取）：" + $_.Exception.Message)
+  }
+  $now = (Get-Date).ToString('o')
+  $why = if (-not [string]::IsNullOrWhiteSpace($ReasonText)) { $ReasonText.Trim() } else { '由人工通过 queue recall 撤回（未执行）' }
+  $normCwd = if ($req) { Normalize-BusPath ([string]$req.cwd) } else { '' }
+  $sKey = if ($req) { Get-SessionKey ([string]$req.from) ([string]$req.to) $normCwd (Get-SessionTaskScope ([string]$req.taskTag) ([string]$req.root)) } else { '' }
+  $outObj = [ordered]@{
+    id              = $MsgId
+    from            = $(if ($req) { [string]$req.from } else { $null })
+    to              = $(if ($req) { [string]$req.to } else { $null })
+    type            = $(if ($req) { [string]$req.type } else { 'task' })
+    action          = $(if ($req -and $req.action) { [string]$req.action } else { 'task' })
+    root            = $(if ($req) { [string]$req.root } else { $null })
+    parent          = $(if ($req) { [string]$req.parent } else { $null })
+    cwd             = $normCwd
+    taskTag         = $(if ($req) { [string]$req.taskTag } else { $null })
+    sessionKey      = $sKey
+    status          = 'recalled'
+    phase           = 'finished'
+    failedPhase     = $null
+    sessionId       = $null
+    reply           = $null
+    error           = $why
+    startedAt       = $now
+    finishedAt      = $now
+    durationSeconds = 0
+  }
+  Write-JsonAtomic (Join-BusIdPath 'queue\outbox' $MsgId '.json') $outObj
+  $rec = Get-MsgRecord $MsgId
+  if ($rec) {
+    $rec | Add-Member -Force -NotePropertyName status -NotePropertyValue 'recalled'
+    $rec | Add-Member -Force -NotePropertyName error -NotePropertyValue $why
+    $rec | Add-Member -Force -NotePropertyName finishedAt -NotePropertyValue $now
+    Save-MsgRecord $rec
+  }
+  if ($req) { try { Clear-SeenDedup $req } catch { } }
+  Append-Ledger ([ordered]@{
+    ts         = $now
+    event      = 'recalled'
+    id         = $MsgId
+    from       = $(if ($req) { [string]$req.from } else { '' })
+    to         = $(if ($req) { [string]$req.to } else { '' })
+    root       = $(if ($req) { [string]$req.root } else { '' })
+    sessionKey = $sKey
+    reason     = $why
+  })
+  return [ordered]@{
+    ok         = $true
+    id         = $MsgId
+    status     = 'recalled'
+    sessionKey = $sKey
+    reason     = $why
+    recalledAt = $now
+  }
+}
+
+function Invoke-Queue {
+  Ensure-BusDirs
+  $sub = if ([string]::IsNullOrWhiteSpace($SubCommand)) { 'list' } else { $SubCommand.Trim().ToLowerInvariant() }
+  switch ($sub) {
+    'list' {
+      $pausesReg = Read-SessionQueuePauses -AllowCorrupt
+      $pausedList = @()
+      foreach ($k in $pausesReg.pauses.Keys) {
+        if (-not [string]::IsNullOrWhiteSpace($SessionKey) -and ($k -ine $SessionKey.Trim())) { continue }
+        $v = $pausesReg.pauses[$k]
+        $agents = Get-SessionKeyAgents $k
+        if ($For -and ($agents[0] -ne $For) -and ($agents[1] -ne $For)) { continue }
+        $waitingForKey = @(Get-QueuedSessionInboxItems -SessionKey $k)
+        $pausedList += [ordered]@{
+          sessionKey      = $k
+          from            = [string]$agents[0]
+          to              = [string]$agents[1]
+          pausedAt        = (Format-BusTimestamp $v.pausedAt)
+          manual          = [bool]$v.manual
+          triggerMsgId    = $v.triggerMsgId
+          triggerStatus   = $v.triggerStatus
+          writeViolation  = [bool]$v.writeViolation
+          reason          = [string]$v.reason
+          waitingCount    = $waitingForKey.Count
+          waitingIds      = @($waitingForKey | ForEach-Object { $_.id })
+        }
+      }
+      $queuedRaw = @(Get-QueuedSessionInboxItems -SessionKey $SessionKey -ForAgent $For)
+      $queuedOut = @()
+      foreach ($q in $queuedRaw) {
+        $pEntry = if ($pausesReg.pauses.Contains($q.sessionKey)) { $pausesReg.pauses[$q.sessionKey] } else { $null }
+        $queuedOut += [ordered]@{
+          id          = $q.id
+          from        = $q.from
+          to          = $q.to
+          action      = $q.action
+          taskTag     = $q.taskTag
+          cwd         = $q.cwd
+          sessionKey  = $q.sessionKey
+          created     = $q.created
+          paused      = ($null -ne $pEntry)
+          pauseReason = $(if ($pEntry) { [string]$pEntry.reason } else { $null })
+        }
+      }
+      if ($Brief) {
+        $lines = @()
+        $lines += ('待派发队列：' + $queuedOut.Count + ' 条 ｜ 暂停中的会话队列：' + $pausedList.Count + ' 个')
+        foreach ($p in $pausedList) {
+          $lines += ('  [已暂停] ' + $p.sessionKey + '（等待 ' + $p.waitingCount + ' 条）｜ ' + $p.reason)
+        }
+        foreach ($q in $queuedOut) {
+          $tag = if ($q.paused) { '[排队·已暂停]' } else { '[排队]' }
+          $lines += ('  ' + $tag + ' ' + $q.id + ' ｜ ' + $q.from + '→' + $q.to + ' (' + $q.action + ') ｜ ' + $q.taskTag)
+        }
+        Write-Output ($lines -join "`r`n")
+        return
+      }
+      return (Write-Result ([ordered]@{
+        globalPaused  = (Test-Pause)
+        pausedCount   = $pausedList.Count
+        pausedSessions = @($pausedList)
+        queuedCount   = $queuedOut.Count
+        queued        = @($queuedOut)
+      }))
+    }
+    'pause' {
+      $sKey = Resolve-QueueSessionKeyArg
+      $waiting = @(Get-QueuedSessionInboxItems -SessionKey $sKey)
+      $reasonTxt = if (-not [string]::IsNullOrWhiteSpace($Comment)) { $Comment.Trim() } else { '人工通过 queue pause 暂停同会话后续队列' }
+      $entry = Set-SessionQueuePaused -SessionKey $sKey -TriggerMsgId $Id -Reason $reasonTxt -TriggerStatus 'manual' -QueuedIds @($waiting | ForEach-Object { $_.id }) -Manual
+      Append-Ledger ([ordered]@{
+        ts          = (Get-Date).ToString('o')
+        event       = 'queue_paused'
+        id          = $(if ($Id) { $Id } else { '' })
+        sessionKey  = $sKey
+        manual      = $true
+        queuedCount = $waiting.Count
+        reason      = $reasonTxt
+      })
+      return (Write-Result ([ordered]@{
+        ok           = $true
+        action       = 'pause'
+        sessionKey   = $sKey
+        waitingCount = $waiting.Count
+        pause        = $entry
+      }))
+    }
+    'resume' {
+      $sKey = Resolve-QueueSessionKeyArg
+      $discarded = @()
+      if ($Discard) {
+        $waiting = @(Get-QueuedSessionInboxItems -SessionKey $sKey)
+        $whyDiscard = if (-not [string]::IsNullOrWhiteSpace($Comment)) { $Comment.Trim() } else { '通过 queue resume -Discard 放弃并撤回该会话暂停队列中的消息' }
+        foreach ($w in $waiting) {
+          $discarded += (Invoke-RecallInboxItem -MsgId $w.id -ReasonText $whyDiscard)
+        }
+      }
+      $wasPaused = Clear-SessionQueuePaused -SessionKey $sKey
+      Append-Ledger ([ordered]@{
+        ts             = (Get-Date).ToString('o')
+        event          = 'queue_resumed'
+        sessionKey     = $sKey
+        wasPaused      = $wasPaused
+        discardedCount = $discarded.Count
+      })
+      return (Write-Result ([ordered]@{
+        ok             = $true
+        action         = 'resume'
+        sessionKey     = $sKey
+        wasPaused      = $wasPaused
+        discardedCount = $discarded.Count
+        discarded      = @($discarded)
+        hint           = $(if ($Discard) { '已解除暂停并撤回该会话所有排队消息' } elseif ($wasPaused) { '已解除暂停，守护将在下一扫描周期继续派发该会话队列' } else { '该会话原本未处于暂停状态' })
+      }))
+    }
+    'recall' {
+      if ([string]::IsNullOrWhiteSpace($Id)) { throw '缺少 -Id <queuedMsgId>' }
+      $res = Invoke-RecallInboxItem -MsgId $Id -ReasonText $Comment
+      return (Write-Result $res)
+    }
+    default {
+      throw "未知 queue 子命令 '$sub'（只允许 list / pause / resume / recall）"
+    }
+  }
+}
+
+# ============ steer（v2.8.0：运行中主动引导） ============
+function Invoke-Steer {
+  Ensure-BusDirs
+  if ([string]::IsNullOrWhiteSpace($Id)) { throw '缺少 -Id <runningMsgId>' }
+  Assert-SafeBusId $Id '消息标识' | Out-Null
+
+  $fromAgent = Resolve-AgentIdentity
+  if ($BodyFile) {
+    if (-not (Test-Path -LiteralPath $BodyFile)) { throw "BodyFile 不存在：$BodyFile" }
+    $Body = Read-TextBomless $BodyFile
+  }
+  if ([string]::IsNullOrWhiteSpace($Body)) { throw '引导正文为空（用 -Body 或 -BodyFile）' }
+  $steerBody = $Body.Trim()
+  if ($steerBody.Length -gt $script:SteerMaxChars) {
+    throw "引导正文超长（上限 $($script:SteerMaxChars) 字符；长改动请用 -Action amend）"
+  }
+
+  $rec = Get-MsgRecord $Id
+  if (-not $rec) { throw "找不到消息 $Id" }
+  $toAgent = [string]$rec.to
+
+  $out = Read-JsonFile (Join-BusIdPath 'queue\outbox' $Id '.json')
+  $outStatus = if ($out) { [string]$out.status } else { '' }
+  $inProc = Test-Path -LiteralPath (Join-BusIdPath 'queue\processing' $Id '.json') -PathType Leaf
+  $inInbox = Test-Path -LiteralPath (Join-BusIdPath 'queue\inbox' $Id '.json') -PathType Leaf
+
+  if ($outStatus -in @('done', 'partial', 'error', 'failed', 'merged', 'recalled')) {
+    throw "消息 $Id 已结束（status=$outStatus），不能再运行中 steer；请改用 send -Action amend -Parent $Id"
+  }
+  if ((-not $inProc) -and ($outStatus -ne 'running')) {
+    if ($inInbox) {
+      throw "消息 $Id 仍在 queue\inbox 排队尚未开跑，无法 steer；可用 queue recall 撤回重发，或等开跑后再 steer"
+    }
+    throw "消息 $Id 当前不是 running 状态，无法 steer"
+  }
+
+  if ($toAgent -eq 'codex') {
+    $entry = Add-SteerEntry -Id $Id -From $fromAgent -To $toAgent -Body $steerBody
+    Append-Ledger ([ordered]@{
+      ts        = $entry.createdAt
+      event     = 'steer_queued'
+      id        = $Id
+      steerId   = $entry.steerId
+      from      = $fromAgent
+      to        = $toAgent
+      bodyChars = $steerBody.Length
+    })
+    return (Write-Result ([ordered]@{
+      ok        = $true
+      supported = $true
+      mode      = 'live_steer'
+      steerId   = $entry.steerId
+      msgId     = $Id
+      from      = $fromAgent
+      to        = $toAgent
+      status    = 'pending'
+      path      = $entry.path
+      hint      = '已写入 Codex 运行中引导队列，执行器约 2 秒内会通过 turn/steer 注入当前轮次（不打断正在执行的命令）'
+    }))
+  }
+
+  # Claude / DSH 无运行中 steer 通道：诚实说明，绝不假装能中途注入；传 -FallbackAmend 时转为排队 amend
+  if (-not $FallbackAmend) {
+    throw "目标端 '$toAgent' 原生不支持运行中 steer（当前仅 codex 支持 turn/steer）；请加 -FallbackAmend 自动转为排队 amend，或等本轮结束后发 send -Action amend -Parent $Id"
+  }
+
+  $normCwd = Normalize-BusPath ([string]$rec.cwd)
+  $poolName = Resolve-PoolName $normCwd
+  $amendBody = ("【池】{0}｜目标目录 {1}`r`n`r`n{2}" -f $poolName, $normCwd, $steerBody)
+  $rootId = [string]$rec.root
+  $effTaskTag = [string]$rec.taskTag
+  $taskScope = Get-SessionTaskScope $effTaskTag $rootId
+  $hop = @()
+  if ($rec.hop) { $hop = @(@($rec.hop) | ForEach-Object { [string]$_ }) }
+  if ($hop -notcontains $fromAgent) { $hop += $fromAgent }
+  $newId = New-MsgId
+  $amendReq = [ordered]@{
+    id                     = $newId
+    from                   = $fromAgent
+    to                     = $toAgent
+    type                   = 'task'
+    action                 = 'amend'
+    root                   = $rootId
+    parent                 = $Id
+    depth                  = [int]$rec.depth
+    maxDepth               = $(if ($rec.maxDepth) { [int]$rec.maxDepth } else { 2 })
+    hop                    = @($hop)
+    cwd                    = $normCwd
+    autoDeclared           = $false
+    poolDeclarationMissing = $false
+    taskTag                = $effTaskTag
+    taskScope              = $taskScope
+    writeScope             = [string]$rec.writeScope
+    readOnly               = [bool]$rec.readOnly
+    blind                  = $false
+    blindInputs            = @()
+    denyPaths              = @()
+    callerSession          = (Resolve-CallerSession)
+    session                = 'reuse'
+    timeoutMinutes         = $null
+    checkpointMinutes      = 0
+    body                   = $amendBody
+    created                = (Get-Date).ToString('o')
+    status                 = 'pending'
+  }
+  $guardErr = Test-MsgGuard $amendReq
+  if ($guardErr) { throw ('回退为排队 amend 时被校验拦截：' + $guardErr) }
+  Write-JsonAtomic (Join-BusIdPath 'queue\inbox' $newId '.json') $amendReq
+  return (Write-Result ([ordered]@{
+    ok        = $true
+    supported = $false
+    mode      = 'fallback_amend'
+    msgId     = $newId
+    parent    = $Id
+    from      = $fromAgent
+    to        = $toAgent
+    status    = 'queued'
+    hint      = ("目标端 '$toAgent' 不支持运行中 steer，已按 -FallbackAmend 自动入队为下一轮增量补丁 amend（单号 $newId），将在本轮结束后复用同一会话执行")
+  }))
 }
 
 # ============ inbox（查看已完成的回包历史） ============
@@ -890,9 +1443,25 @@ function Get-ReplyHead {
   return $t
 }
 
-# ============ trace（端到端全链路溯源） ============
+# ============ trace（端到端全链路溯源；v2.9.0 支持 -File 按产物反查归属） ============
 function Invoke-Trace {
-  if (-not $Id) { throw '缺少 -Id（可传任意 msgId 或 rootId）' }
+  if ((-not $Id) -and (-not [string]::IsNullOrWhiteSpace($File))) {
+    $hit = Find-FileSourceReceipt -FilePath $File -BaseCwd $Cwd -All
+    return (Write-Result ([ordered]@{
+      mode                 = 'by_file'
+      query                = $hit.query
+      found                = $hit.found
+      resolvedPath         = $hit.resolvedPath
+      existsOnDisk         = $hit.existsOnDisk
+      currentSha256        = $hit.currentSha256
+      modifiedSinceReceipt = $hit.modifiedSinceReceipt
+      count                = $hit.count
+      latest               = $hit.latest
+      history              = $hit.matches
+      error                = $hit.error
+    }))
+  }
+  if (-not $Id) { throw '缺少 -Id（可传任意 msgId 或 rootId），或传 -File "<产物路径>" 按文件反查归属' }
   Assert-SafeBusId $Id '消息标识或 rootId' | Out-Null
   $rootId = $Id
   $seed = Get-MsgRecord $Id
@@ -951,6 +1520,11 @@ function Invoke-Trace {
       writeViolation         = $(if ($o -and $null -ne $o.writeViolation) { [bool]$o.writeViolation } else { $false })
       violation              = $(if ($o) { $o.violation } else { $null })
       writeVerification      = $(if ($o) { $o.writeVerification } else { $null })
+      inputDrifted           = $(if ($o -and $o.PSObject.Properties['inputDrifted']) { [bool]$o.inputDrifted } else { $false })
+      forFile                = $(if ($o -and $o.PSObject.Properties['forFile']) { $o.forFile } elseif ($m.PSObject.Properties['forFile']) { $m.forFile } else { $null })
+      cacheHitRatio          = $(if ($o -and $o.PSObject.Properties['cacheHitRatio']) { $o.cacheHitRatio } else { $null })
+      rateLimited            = $(if ($o -and $o.PSObject.Properties['rateLimited']) { [bool]$o.rateLimited } else { $false })
+      rateLimitHits          = $(if ($o -and $o.PSObject.Properties['rateLimitHits'] -and $o.rateLimitHits) { [int]$o.rateLimitHits } else { 0 })
       warning                = $(if ($o) { $o.warning } else { $null })
       bodyHead               = (Get-ReplyHead ([string]$m.body))
       replyHead       = $(if ($o) { Get-ReplyHead ([string]$o.reply) } else { '' })
@@ -967,16 +1541,25 @@ function Invoke-Trace {
   }))
 }
 
-# ============ audit（多 Agent 协作审计报表） ============
+# ============ audit（多 Agent 协作审计报表；v2.9.0 补齐缓存命中率、按 TaskTag 成本分摊与 429 限流统计） ============
 function Invoke-Audit {
   $cut = (Get-Date).AddDays(-1 * [math]::Max(1, $Days))
   $msgFiles = Get-ChildItem -LiteralPath (Join-Bus 'state\msgs') -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name
 
   $total = 0; $doneCnt = 0; $errCnt = 0; $otherCnt = 0
   $poolMissingCnt = 0
+  $driftedTotal = 0
   $writeViolations = @()
   $byDir = [ordered]@{}
   $byAction = [ordered]@{}
+  $byActionTok = @{}
+  $byTag = [ordered]@{}
+  $prevCumBySid = @{}
+  [long]$sumIn = 0; [long]$sumUncached = 0; [long]$sumCacheRead = 0; [long]$sumCacheWrite = 0; [long]$sumOut = 0
+  [double]$sumCost = 0.0; $costCount = 0; $costMissingCnt = 0
+  [double]$sumEstCost = 0.0; $estCostCount = 0
+  $rateLimitList = @()
+  $rateLimitHitsTotal = 0
   $durList = @()
   $failures = @()
   $touchedAll = @()
@@ -993,6 +1576,9 @@ function Invoke-Audit {
     $st = if ($o) { [string]$o.status } else { [string]$m.status }
     $act = if ($m.action) { [string]$m.action } else { 'task' }
     $dirKey = "$($m.from)->$($m.to)"
+    $errRaw = if ($o -and $o.error) { [string]$o.error } else { [string]$m.error }
+    $sidStr = if ($o -and $o.sessionId) { [string]$o.sessionId } else { '' }
+    $tagKey = if (-not [string]::IsNullOrWhiteSpace([string]$m.taskTag)) { [string]$m.taskTag } else { '(无标签)' }
 
     $total++
     if ($st -eq 'done') { $doneCnt++ } elseif ($st -in @('error', 'rejected', 'interrupted')) { $errCnt++ } else { $otherCnt++ }
@@ -1009,6 +1595,8 @@ function Invoke-Audit {
 
     $createdIso = Format-BusTimestamp $m.created
     if (($o -and [bool]$o.poolDeclarationMissing) -or ([bool]$m.poolDeclarationMissing)) { $poolMissingCnt++ }
+    $isDrifted = [bool](($o -and $o.PSObject.Properties['inputDrifted'] -and [bool]$o.inputDrifted) -or ($m.PSObject.Properties['inputDrifted'] -and [bool]$m.inputDrifted))
+    if ($isDrifted) { $driftedTotal++ }
     if ($o -and [bool]$o.writeViolation) {
       $writeViolations += [ordered]@{
         msgId     = [string]$m.id
@@ -1024,8 +1612,70 @@ function Invoke-Audit {
       $touchedAll += [ordered]@{ msgId = [string]$m.id; agent = [string]$m.to; file = [string]$tf; ts = $createdIso }
     }
 
+    # v2.9.0：规范化 token / 缓存命中 / 429 限流提取（含历史 Codex thread_cumulative 同会话去重差分）
+    $ta = Get-NormalizedTokenAudit -Audit $(if ($o) { $o.audit } else { $null }) -To ([string]$m.to) -ErrorText $errRaw -OutboxStatus $st
+    [long]$effIn = 0; [long]$effUncached = 0; [long]$effCr = 0; [long]$effCw = 0; [long]$effOut = 0
+    if ($ta.hasUsage) {
+      $effIn = [long]$ta.inputTokens
+      $effCr = [long]$ta.cacheReadTokens
+      $effCw = [long]$ta.cacheWriteTokens
+      $effOut = [long]$ta.outputTokens
+      if (($ta.usageScope -eq 'thread_cumulative') -and (-not [string]::IsNullOrWhiteSpace($sidStr))) {
+        if ($prevCumBySid.ContainsKey($sidStr)) {
+          $prevC = $prevCumBySid[$sidStr]
+          $effIn  = [long][math]::Max(0, $effIn  - [long]$prevC.in)
+          $effCr  = [long][math]::Max(0, $effCr  - [long]$prevC.cr)
+          $effCw  = [long][math]::Max(0, $effCw  - [long]$prevC.cw)
+          $effOut = [long][math]::Max(0, $effOut - [long]$prevC.out)
+        }
+        $prevCumBySid[$sidStr] = @{ in = [long]$ta.inputTokens; cr = [long]$ta.cacheReadTokens; cw = [long]$ta.cacheWriteTokens; out = [long]$ta.outputTokens }
+      }
+      $effUncached = [long][math]::Max(0, $effIn - $effCr - $effCw)
+      $sumIn += $effIn; $sumUncached += $effUncached; $sumCacheRead += $effCr; $sumCacheWrite += $effCw; $sumOut += $effOut
+    }
+    if ($null -ne $ta.costUsd) { $sumCost += [double]$ta.costUsd; $costCount++ }
+    elseif ($st -in @('done', 'partial', 'error')) { $costMissingCnt++ }
+    if ($null -ne $ta.estimatedCostUsd) { $sumEstCost += [double]$ta.estimatedCostUsd; $estCostCount++ }
+
+    if ($ta.rateLimit.hit) {
+      $rateLimitHitsTotal += [int]$ta.rateLimit.count
+      $rateLimitList += [ordered]@{
+        msgId   = [string]$m.id
+        ts      = $createdIso
+        dir     = $dirKey
+        taskTag = $tagKey
+        status  = $st
+        hits    = [int]$ta.rateLimit.count
+        retries = [int]$ta.rateLimit.retries
+        kind    = $ta.rateLimit.kind
+        detail  = $ta.rateLimit.detail
+      }
+    }
+
+    if (-not $byActionTok.ContainsKey($act)) {
+      $byActionTok[$act] = @{ count = 0; inTok = [long]0; crTok = [long]0; cwTok = [long]0; outTok = [long]0 }
+    }
+    $byActionTok[$act].count++
+    $byActionTok[$act].inTok += $effIn; $byActionTok[$act].crTok += $effCr; $byActionTok[$act].cwTok += $effCw; $byActionTok[$act].outTok += $effOut
+
+    if (-not $byTag.Contains($tagKey)) {
+      $byTag[$tagKey] = @{
+        taskTag = $tagKey; msgs = 0; done = 0; failed = 0; drifted = 0
+        inTok = [long]0; crTok = [long]0; cwTok = [long]0; outTok = [long]0
+        costUsd = 0.0; costCount = 0; costMissing = 0; estCostUsd = 0.0; estCount = 0
+        rlMsgs = 0; rlHits = 0
+      }
+    }
+    $tb = $byTag[$tagKey]
+    $tb.msgs++
+    if ($st -eq 'done') { $tb.done++ } elseif ($st -in @('error', 'rejected', 'interrupted')) { $tb.failed++ }
+    if ($isDrifted) { $tb.drifted++ }
+    $tb.inTok += $effIn; $tb.crTok += $effCr; $tb.cwTok += $effCw; $tb.outTok += $effOut
+    if ($null -ne $ta.costUsd) { $tb.costUsd += [double]$ta.costUsd; $tb.costCount++ } elseif ($st -in @('done', 'partial', 'error')) { $tb.costMissing++ }
+    if ($null -ne $ta.estimatedCostUsd) { $tb.estCostUsd += [double]$ta.estimatedCostUsd; $tb.estCount++ }
+    if ($ta.rateLimit.hit) { $tb.rlMsgs++; $tb.rlHits += [int]$ta.rateLimit.count }
+
     if ($st -ne 'done') {
-      $errRaw = if ($o -and $o.error) { [string]$o.error } else { [string]$m.error }
       $failures += [ordered]@{
         msgId = [string]$m.id; dir = $dirKey; status = $st
         error = ($errRaw -replace "`r?`n", ' ')
@@ -1033,19 +1683,78 @@ function Invoke-Audit {
       }
     }
 
+    $msgHitRatio = if ($effIn -gt 0) { [math]::Round([double]$effCr / [double]$effIn, 4) } else { $null }
     $rows += [ordered]@{
-      msgId   = [string]$m.id
-      ts      = $createdIso
-      dir     = $dirKey
-      action  = $act
-      status  = $st
-      durSec  = $dur
-      cwd     = [string]$m.cwd
-      taskTag = [string]$m.taskTag
-      sid     = $(if ($o -and $o.sessionId) { [string]$o.sessionId } else { '' })
-      reused  = $(if ($o) { $o.reusedSession } else { $null })
-      touched = $touched.Count
+      msgId         = [string]$m.id
+      ts            = $createdIso
+      dir           = $dirKey
+      action        = $act
+      status        = $st
+      durSec        = $dur
+      cwd           = [string]$m.cwd
+      taskTag       = [string]$m.taskTag
+      sid           = $sidStr
+      reused        = $(if ($o) { $o.reusedSession } else { $null })
+      touched       = $touched.Count
+      costUsd       = $ta.costUsd
+      cacheHitRatio = $msgHitRatio
+      rateLimited   = [bool]$ta.rateLimit.hit
+      inputDrifted  = $isDrifted
     }
+  }
+
+  $overallCacheHit = if ($sumIn -gt 0) { [math]::Round([double]$sumCacheRead / [double]$sumIn, 4) } else { $null }
+  $byTaskTagOut = @()
+  foreach ($tk in $byTag.Keys) {
+    $tb = $byTag[$tk]
+    $tHit = if ($tb.inTok -gt 0) { [math]::Round([double]$tb.crTok / [double]$tb.inTok, 4) } else { $null }
+    $byTaskTagOut += [ordered]@{
+      taskTag          = $tk
+      msgCount         = [int]$tb.msgs
+      doneCount        = [int]$tb.done
+      failedCount      = [int]$tb.failed
+      driftedCount     = [int]$tb.drifted
+      inputTokens      = [long]$tb.inTok
+      cacheReadTokens  = [long]$tb.crTok
+      cacheWriteTokens = [long]$tb.cwTok
+      outputTokens     = [long]$tb.outTok
+      cacheHitRatio    = $tHit
+      costUsd          = $(if ($tb.costCount -gt 0) { [math]::Round($tb.costUsd, 4) } else { $null })
+      costMissingCount = [int]$tb.costMissing
+      estimatedCostUsd = $(if ($tb.estCount -gt 0) { [math]::Round($tb.estCostUsd, 4) } else { $null })
+      rateLimitedCount = [int]$tb.rlMsgs
+      rateLimitHits    = [int]$tb.rlHits
+    }
+  }
+  $byTaskTagOut = @($byTaskTagOut | Sort-Object -Property @{ Expression = { if ($null -ne $_.costUsd) { $_.costUsd } else { -1 } }; Descending = $true }, @{ Expression = { $_.inputTokens }; Descending = $true })
+
+  $byActionCacheOut = [ordered]@{}
+  foreach ($ak in $byAction.Keys) {
+    $ab = $byActionTok[$ak]
+    $aHit = if ($ab -and $ab.inTok -gt 0) { [math]::Round([double]$ab.crTok / [double]$ab.inTok, 4) } else { $null }
+    $byActionCacheOut[$ak] = [ordered]@{
+      count           = [int]$ab.count
+      inputTokens     = [long]$ab.inTok
+      cacheReadTokens = [long]$ab.crTok
+      outputTokens    = [long]$ab.outTok
+      cacheHitRatio   = $aHit
+    }
+  }
+
+  $tokenTotals = [ordered]@{
+    inputTokens           = $sumIn
+    uncachedInputTokens   = $sumUncached
+    cacheReadTokens       = $sumCacheRead
+    cacheWriteTokens      = $sumCacheWrite
+    outputTokens          = $sumOut
+    overallCacheHitRatio  = $overallCacheHit
+    totalCostUsd          = $(if ($costCount -gt 0) { [math]::Round($sumCost, 4) } else { $null })
+    costReportedCount     = $costCount
+    costMissingCount      = $costMissingCnt
+    totalEstimatedCostUsd = $(if ($estCostCount -gt 0) { [math]::Round($sumEstCost, 4) } else { $null })
+    rateLimitedMessages   = $rateLimitList.Count
+    rateLimitHitsTotal    = $rateLimitHitsTotal
+    inputDriftedCount     = $driftedTotal
   }
 
   # 会话健康度
@@ -1077,15 +1786,36 @@ function Invoke-Audit {
     $md.Add("- 统计窗口：最近 $Days 天")
     $md.Add("- 总计消息：**$total** 条（成功 **$doneCnt** / 失败或中断 **$errCnt** / 进行中 **$otherCnt**）")
     $md.Add("- 耗时统计：平均 **${avgDur}s** / 最长 **${maxDur}s**")
-    $md.Add("- 合规审计：首行缺池声明（自动补声明）**$poolMissingCnt** 条｜写域违规 **$($writeViolations.Count)** 条")
+    $hitStr = if ($null -ne $overallCacheHit) { ('{0:N1}%' -f ($overallCacheHit * 100)) } else { '未提供' }
+    $costStr = if ($costCount -gt 0) { ('${0:N4}（另有 {1} 单未报美元金额）' -f $sumCost, $costMissingCnt) } else { '未提供' }
+    $md.Add("- 成本与缓存：原生花费 **$costStr**｜总输入 **$sumIn**（缓存读 **$sumCacheRead** / 缓存写 **$sumCacheWrite** / 命中率 **$hitStr**）｜输出 **$sumOut**")
+    $md.Add("- 合规与限流：首行缺池声明 **$poolMissingCnt** 条｜写域违规 **$($writeViolations.Count)** 条｜基线漂移 **$driftedTotal** 条｜触发 429 限流 **$($rateLimitList.Count)** 单（累计 $rateLimitHitsTotal 次）")
     $md.Add("")
-    $md.Add("## 一、按方向与动作分布")
+    $md.Add("## 一、按方向与动作分布（含缓存命中对照）")
     $md.Add("")
     $md.Add("| 方向 | 次数 |")
     $md.Add("|---|---|")
     foreach ($k in $byDir.Keys) { $md.Add("| $k | $($byDir[$k]) |") }
     $md.Add("")
-    $md.Add("## 二、复用会话健康度（按任务记账；达到 $($script:SessionWarnTurn) 批或 40%–50% 阈值即该交接；下一单总线自动换新）")
+    $md.Add("| 动作 | 次数 | 总输入 Token | 缓存读 Token | 缓存命中率 |")
+    $md.Add("|---|---|---|---|---|")
+    foreach ($ak in $byActionCacheOut.Keys) {
+      $av = $byActionCacheOut[$ak]
+      $ah = if ($null -ne $av.cacheHitRatio) { ('{0:N1}%' -f ($av.cacheHitRatio * 100)) } else { '—' }
+      $md.Add("| $ak | $($av.count) | $($av.inputTokens) | $($av.cacheReadTokens) | $ah |")
+    }
+    $md.Add("")
+    $md.Add("## 二、按任务标签（TaskTag）成本与缓存分摊")
+    $md.Add("")
+    $md.Add("| TaskTag | 单数(成/败) | 总输入 | 缓存读 | 命中率 | 输出 | 原生花费(USD) | 429限流 | 漂移 |")
+    $md.Add("|---|---|---|---|---|---|---|---|---|")
+    foreach ($tb in $byTaskTagOut) {
+      $th = if ($null -ne $tb.cacheHitRatio) { ('{0:N1}%' -f ($tb.cacheHitRatio * 100)) } else { '—' }
+      $tcStr = if ($null -ne $tb.costUsd) { ('${0:N4}' -f $tb.costUsd) } else { '未提供' }
+      $md.Add("| ``$($tb.taskTag)`` | $($tb.msgCount) ($($tb.doneCount)/$($tb.failedCount)) | $($tb.inputTokens) | $($tb.cacheReadTokens) | $th | $($tb.outputTokens) | $tcStr | $($tb.rateLimitedCount)单/$($tb.rateLimitHits)次 | $($tb.driftedCount) |")
+    }
+    $md.Add("")
+    $md.Add("## 三、复用会话健康度（按任务记账；达到 $($script:SessionWarnTurn) 批或 40%–50% 阈值即该交接；下一单总线自动换新）")
     $md.Add("")
     $md.Add("| 会话键 | sessionId | 累计批次 | 建议 | 最近活跃 |")
     $md.Add("|---|---|---|---|---|")
@@ -1094,16 +1824,26 @@ function Invoke-Audit {
       $md.Add("| ``$($sh.sessionKey)`` | ``$($sh.sessionId)`` | $($sh.turnCount) | $flag | $($sh.updatedAt) |")
     }
     $md.Add("")
-    $md.Add("## 三、消息明细（按时间）")
+    $md.Add("## 四、消息明细（按时间）")
     $md.Add("")
-    $md.Add("| msgId | 方向 | 动作 | 状态 | 耗时(s) | 改动文件数 | 目录 |")
-    $md.Add("|---|---|---|---|---|---|---|")
+    $md.Add("| msgId | 方向 | 动作 | 状态 | 耗时(s) | 缓存命中 | 限流 | 改动文件数 | 目录 |")
+    $md.Add("|---|---|---|---|---|---|---|---|---|")
     foreach ($row in $rows) {
-      $md.Add("| ``$($row.msgId)`` | $($row.dir) | $($row.action) | $($row.status) | $($row.durSec) | $($row.touched) | $($row.cwd) |")
+      $rh = if ($null -ne $row.cacheHitRatio) { ('{0:N1}%' -f ($row.cacheHitRatio * 100)) } else { '—' }
+      $rlTag = if ($row.rateLimited) { '429' } else { '—' }
+      $md.Add("| ``$($row.msgId)`` | $($row.dir) | $($row.action) | $($row.status) | $($row.durSec) | $rh | $rlTag | $($row.touched) | $($row.cwd) |")
+    }
+    if ($rateLimitList.Count -gt 0) {
+      $md.Add("")
+      $md.Add("## 五、429 / 上游限流与重试明细")
+      $md.Add("")
+      foreach ($rl in $rateLimitList) {
+        $md.Add("- ``$($rl.msgId)`` ($($rl.dir), $($rl.status), 命中 $($rl.hits) 次 / 重试 $($rl.retries) 次, tag=$($rl.taskTag)): $($rl.detail)")
+      }
     }
     if ($touchedAll.Count -gt 0) {
       $md.Add("")
-      $md.Add("## 四、文件变更归因清单")
+      $md.Add("## 六、文件变更归因清单")
       $md.Add("")
       $md.Add("| 时间 | 执行 Agent | msgId | 文件路径 |")
       $md.Add("|---|---|---|---|")
@@ -1113,7 +1853,7 @@ function Invoke-Audit {
     }
     if ($failures.Count -gt 0) {
       $md.Add("")
-      $md.Add("## 五、失败与异常记录")
+      $md.Add("## 七、失败与异常记录")
       $md.Add("")
       foreach ($fl in $failures) {
         $md.Add("- ``$($fl.msgId)`` ($($fl.dir), $($fl.status)): $($fl.error)")
@@ -1121,7 +1861,7 @@ function Invoke-Audit {
     }
     if ($writeViolations.Count -gt 0) {
       $md.Add("")
-      $md.Add("## 六、写域 / 只读违规记录")
+      $md.Add("## 八、写域 / 只读违规记录")
       $md.Add("")
       foreach ($wv in $writeViolations) {
         $md.Add("- ``$($wv.msgId)`` ($($wv.dir), $($wv.violation)): $($wv.warning)")
@@ -1131,22 +1871,27 @@ function Invoke-Audit {
   }
 
   return (Write-Result ([ordered]@{
-    days                      = $Days
-    total                     = $total
-    done                      = $doneCnt
-    failed                    = $errCnt
-    inProgress                = $otherCnt
-    avgSeconds                = $avgDur
-    maxSeconds                = $maxDur
-    poolDeclarationMissing    = $poolMissingCnt
-    writeViolationCount       = $writeViolations.Count
-    writeViolations           = $writeViolations
-    byDirection               = $byDir
-    byAction      = $byAction
-    sessionHealth = $sessHealth
-    touchedFiles  = $touchedAll
-    failures      = $failures
-    reportPath    = $reportPath
+    days                   = $Days
+    total                  = $total
+    done                   = $doneCnt
+    failed                 = $errCnt
+    inProgress             = $otherCnt
+    avgSeconds             = $avgDur
+    maxSeconds             = $maxDur
+    poolDeclarationMissing = $poolMissingCnt
+    inputDriftedCount      = $driftedTotal
+    writeViolationCount    = $writeViolations.Count
+    writeViolations        = $writeViolations
+    tokenTotals            = $tokenTotals
+    byTaskTag              = $byTaskTagOut
+    byActionCache          = $byActionCacheOut
+    rateLimits             = $rateLimitList
+    byDirection            = $byDir
+    byAction               = $byAction
+    sessionHealth          = $sessHealth
+    touchedFiles           = $touchedAll
+    failures               = $failures
+    reportPath             = $reportPath
   }))
 }
 
@@ -1215,6 +1960,7 @@ function Invoke-Doctor {
   $dh = Get-DaemonHealth
   $paused = Test-Pause
   $coreIntegrity = Get-CoreStateIntegrity
+  $cfgCheck = Test-BusConfig
 
   # 检查计划任务 & 启动文件夹
   $taskInstalled = $false
@@ -1304,6 +2050,22 @@ function Invoke-Doctor {
   # 检查队列积压；失败单同时取明细（P1-1：失败队列至少 WARN，并列出失败单）
   $failedItems = @(Get-FailedQueueItems -FailedDir (Join-Bus 'queue\failed') -OutboxDir (Join-Bus 'queue\outbox'))
 
+  # v2.8.0：检查是否存在被自动/人工暂停的同会话队列
+  $pausedQueueReg = Read-SessionQueuePauses -AllowCorrupt
+  $pausedQueueItems = @()
+  foreach ($pk in $pausedQueueReg.pauses.Keys) {
+    $pv = $pausedQueueReg.pauses[$pk]
+    $wItems = @(Get-QueuedSessionInboxItems -SessionKey $pk)
+    $pausedQueueItems += [ordered]@{
+      sessionKey    = $pk
+      pausedAt      = (Format-BusTimestamp $pv.pausedAt)
+      triggerMsgId  = $pv.triggerMsgId
+      reason        = [string]$pv.reason
+      waitingCount  = $wItems.Count
+      waitingIds    = @($wItems | ForEach-Object { $_.id })
+    }
+  }
+
   # 检查看板计划任务与健康文件（P1-1：看板异常不再假绿）
   $dashTaskInstalled = $false
   $dashTaskState = 'missing'
@@ -1369,6 +2131,12 @@ function Invoke-Doctor {
 
   $issues = @()
   $warns = @()
+  if ($cfgCheck -and @($cfgCheck.errors).Count -gt 0) {
+    foreach ($ce in @($cfgCheck.errors)) { $issues += ('配置错误：' + [string]$ce) }
+  }
+  if ($cfgCheck -and @($cfgCheck.warnings).Count -gt 0) {
+    foreach ($cw in @($cfgCheck.warnings)) { $warns += ('配置提示：' + [string]$cw) }
+  }
   if (-not $dh.alive) { $issues += '总线守护进程未运行（需运行 install-daemon.ps1 拉起）' }
   elseif (-not $dh.healthy) { $issues += ('守护进程存活但心跳不健康：' + $(if ($dh.healthReason) { $dh.healthReason } else { '原因未知' })) }
   elseif ([string]$dh.version -ne $script:BusVersion) { $issues += ("守护版本 $($dh.version) 与当前总线 $($script:BusVersion) 不一致，需让 watchdog 重启守护") }
@@ -1387,13 +2155,17 @@ function Invoke-Doctor {
     $failedDesc = ($failedItems | ForEach-Object { '{0}（{1}）' -f $_.id, $_.reason }) -join '；'
     $warns += ("失败队列有 {0} 条失败单：{1}" -f $failedItems.Count, $failedDesc)
   }
+  if ($pausedQueueItems.Count -gt 0) {
+    $pqDesc = ($pausedQueueItems | ForEach-Object { '{0}（等 {1} 条）' -f $_.sessionKey, $_.waitingCount }) -join '；'
+    $warns += ("以下会话队列因上轮失败/暂停被冻结（需用 queue resume 或 queue recall 处理）：{0}" -f $pqDesc)
+  }
   if ($dashProblems.Count -gt 0) {
     $warns += ('看板不健康：' + ($dashProblems -join '；'))
   }
 
   $overall = if ($issues.Count -gt 0) { 'ERROR' } elseif ($warns.Count -gt 0) { 'WARN' } else { 'OK' }
 
-  return (Write-Result ([ordered]@{
+  $docObj = [ordered]@{
     version    = $script:BusVersion
     overall    = $overall
     checkedAt  = (Get-Date).ToString('o')
@@ -1402,6 +2174,7 @@ function Invoke-Doctor {
     endpoints  = [ordered]@{ dshRunning = $dshRunning; claudeExe = $claudeExe; codexExe = $codexExe; codexRunner = $codexRunner }
     queues     = $qCounts
     failedQueue = [ordered]@{ count = $failedItems.Count; items = @($failedItems) }
+    pausedQueues = [ordered]@{ count = $pausedQueueItems.Count; items = @($pausedQueueItems) }
     dashboard  = [ordered]@{
       taskName      = $script:DashboardTaskName
       taskInstalled = $dashTaskInstalled
@@ -1421,11 +2194,142 @@ function Invoke-Doctor {
     }
     sessionLedger = [ordered]@{ schemaVersion = $reg.version; active = $reg.sessions.Count; legacy = $reg.legacySessions.Count }
     coreState  = $coreIntegrity
+    config     = $cfgCheck
     diskMB     = $busSizeMB
     legacySkillsPresent = $legacySkillsPresent
     issues     = $issues
     warnings   = $warns
-  }))
+  }
+
+  # v2.8.0：-Bundle 一键打包去敏诊断包（只收健康元数据与近期 daemon 日志尾部，严禁打包任务正文/回复与密钥）
+  if ($Bundle) {
+    $bundleOutDir = if (-not [string]::IsNullOrWhiteSpace($OutDir)) {
+      Normalize-BusPath $OutDir
+    } elseif (-not [string]::IsNullOrWhiteSpace($script:HubRoot)) {
+      Join-Path $script:HubRoot 'reports'
+    } else {
+      Join-Bus 'logs'
+    }
+    if (-not (Test-Path -LiteralPath $bundleOutDir)) { New-Item -ItemType Directory -Force -Path $bundleOutDir | Out-Null }
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $zipPath = Join-Path $bundleOutDir ("doctor-bundle-$stamp.zip")
+    $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agentbus-bundle-$PID-$stamp")
+    $bundledFiles = @()
+    try {
+      New-Item -ItemType Directory -Force -Path $stageDir, (Join-Path $stageDir 'logs') | Out-Null
+
+      # 1. doctor.json（去敏）
+      $docJsonTxt = Protect-BusSecrets ($docObj | ConvertTo-Json -Depth 12)
+      [System.IO.File]::WriteAllText((Join-Path $stageDir 'doctor.json'), $docJsonTxt, $script:Utf8NoBom)
+      $bundledFiles += 'doctor.json'
+
+      # 2. sessions-summary.json（仅元数据，绝不含 lastReplyExcerpt）
+      $sessRows = @()
+      foreach ($sk in $reg.sessions.Keys) {
+        $sv = $reg.sessions[$sk]
+        $sdec = Get-SessionHandoffDecision $sv
+        $sessRows += [ordered]@{
+          sessionKey    = $sk
+          taskScope     = $(if ($sv.taskScope) { [string]$sv.taskScope } else { '' })
+          turnCount     = $(if ($sv.turnCount) { [int]$sv.turnCount } else { 1 })
+          health        = $(if ($sdec.warn) { 'warn' } else { 'ok' })
+          autoNewOnNext = [bool]$sdec.autoNew
+          handoffDue    = [bool]($sv.handoffDue -eq $true)
+          updatedAt     = (Format-BusTimestamp $sv.updatedAt)
+        }
+      }
+      [System.IO.File]::WriteAllText((Join-Path $stageDir 'sessions-summary.json'), (Protect-BusSecrets ($sessRows | ConvertTo-Json -Depth 8)), $script:Utf8NoBom)
+      $bundledFiles += 'sessions-summary.json'
+
+      # 3. 配置文件与核心状态摘要（去敏）
+      foreach ($pair in @(
+        @{ src = $script:BusConfigFile; dst = 'bus.config.json' },
+        @{ src = (Join-Bus 'state\daemon.json'); dst = 'daemon.json' },
+        @{ src = (Join-Bus 'state\queue-pauses.json'); dst = 'queue-pauses.json' },
+        @{ src = $dashHealthFile; dst = 'dashboard-health.json' }
+      )) {
+        if (-not [string]::IsNullOrWhiteSpace($pair.src) -and (Test-Path -LiteralPath $pair.src -PathType Leaf)) {
+          $txt = Protect-BusSecrets (Read-TextBomless $pair.src)
+          [System.IO.File]::WriteAllText((Join-Path $stageDir $pair.dst), $txt, $script:Utf8NoBom)
+          $bundledFiles += $pair.dst
+        }
+      }
+
+      # 4. 最近 20 条 outbox 纯元数据（显式剔除 reply 与 body）
+      $recentMeta = @()
+      $obFiles = @(Get-ChildItem -LiteralPath (Join-Bus 'queue\outbox') -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 20)
+      foreach ($of in $obFiles) {
+        $or = Read-JsonFile $of.FullName
+        if (-not $or) { continue }
+        $errRedacted = if ($or.error) { Protect-BusSecrets ([string]$or.error) } else { $null }
+        $recentMeta += [ordered]@{
+          id                = [string]$or.id
+          from              = [string]$or.from
+          to                = [string]$or.to
+          action            = $(if ($or.action) { [string]$or.action } else { 'task' })
+          taskTag           = [string]$or.taskTag
+          status            = [string]$or.status
+          phase             = [string]$or.phase
+          failedPhase       = $(if ($or.PSObject.Properties['failedPhase']) { $or.failedPhase } else { $null })
+          stallReason       = $(if ($or.PSObject.Properties['stallReason']) { $or.stallReason } else { $null })
+          silentSeconds     = $(if ($or.PSObject.Properties['silentSeconds']) { $or.silentSeconds } else { $null })
+          steersCount       = $(if ($or.PSObject.Properties['steersCount']) { [int]$or.steersCount } else { 0 })
+          queuePaused       = $(if ($or.PSObject.Properties['queuePaused']) { [bool]$or.queuePaused } else { $false })
+          writeViolation    = $(if ($or.PSObject.Properties['writeViolation']) { [bool]$or.writeViolation } else { $false })
+          writeVerification = $(if ($or.PSObject.Properties['writeVerification']) { [string]$or.writeVerification } else { $null })
+          durationSeconds   = $(if ($or.PSObject.Properties['durationSeconds']) { $or.durationSeconds } else { $null })
+          startedAt         = (Format-BusTimestamp $or.startedAt)
+          finishedAt        = (Format-BusTimestamp $or.finishedAt)
+          error             = $errRedacted
+        }
+      }
+      [System.IO.File]::WriteAllText((Join-Path $stageDir 'recent-outbox-meta.json'), (Protect-BusSecrets ($recentMeta | ConvertTo-Json -Depth 8)), $script:Utf8NoBom)
+      $bundledFiles += 'recent-outbox-meta.json'
+
+      # 5. 最近 2 份 daemon-*.log 尾部各最多 500 行（去敏）
+      $logFiles = @(Get-ChildItem -LiteralPath (Join-Bus 'logs') -Filter 'daemon-*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)
+      foreach ($lf in $logFiles) {
+        try {
+          $tailLines = @(Get-Content -LiteralPath $lf.FullName -Tail 500 -Encoding UTF8 -ErrorAction SilentlyContinue)
+          $safeLog = Protect-BusSecrets ($tailLines -join "`r`n")
+          [System.IO.File]::WriteAllText((Join-Path $stageDir ('logs\' + $lf.Name)), $safeLog, $script:Utf8NoBom)
+          $bundledFiles += ('logs\' + $lf.Name)
+        } catch { }
+      }
+
+      # 6. manifest.json
+      $bManifest = [ordered]@{
+        bundleVersion = 1
+        busVersion    = $script:BusVersion
+        createdAt     = (Get-Date).ToString('o')
+        host          = $env:COMPUTERNAME
+        redacted      = $true
+        excludes      = @('msgs.body', 'outbox.reply', 'sessions.lastReplyExcerpt', 'credentials')
+        fileCount     = $bundledFiles.Count
+        files         = @($bundledFiles)
+      }
+      [System.IO.File]::WriteAllText((Join-Path $stageDir 'manifest.json'), ($bManifest | ConvertTo-Json -Depth 6), $script:Utf8NoBom)
+
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+      [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $zipPath)
+      $zipLen = (Get-Item -LiteralPath $zipPath).Length
+      $docObj['bundle'] = [ordered]@{
+        ok        = $true
+        path      = $zipPath
+        sizeBytes = $zipLen
+        fileCount = ($bundledFiles.Count + 1)
+        redacted  = $true
+        excludes  = $bManifest.excludes
+      }
+    } finally {
+      if (Test-Path -LiteralPath $stageDir) {
+        try { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+      }
+    }
+  }
+
+  return (Write-Result $docObj)
 }
 
 # ============ status ============
@@ -1434,6 +2338,8 @@ function Invoke-Status {
   $inboxCount = @(Get-ChildItem -LiteralPath (Join-Bus 'queue\inbox') -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
   $procCount  = @(Get-ChildItem -LiteralPath (Join-Bus 'queue\processing') -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
   $failCount  = @(Get-ChildItem -LiteralPath (Join-Bus 'queue\failed') -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
+  $pausedSessCount = 0
+  try { $pausedSessCount = (Read-SessionQueuePauses -AllowCorrupt).pauses.Count } catch { $pausedSessCount = 0 }
 
   $recent = @()
   $briefLines = @()
@@ -1463,7 +2369,7 @@ function Invoke-Status {
     } elseif ($dh.alive) { '进程在但心跳不健康（' + [string]$dh.healthReason + '）' } else { '不在线' }
     $out = @()
     $out += ('AGENT-BUS v' + $script:BusVersion + ' ｜ 守护：' + $beatTxt + ' ｜ 暂停：' + $pausedTxt)
-    $out += ('队列：待处理 ' + $inboxCount + ' ｜ 处理中 ' + $procCount + ' ｜ 失败 ' + $failCount)
+    $out += ('队列：待处理 ' + $inboxCount + ' ｜ 处理中 ' + $procCount + ' ｜ 失败 ' + $failCount + $(if ($pausedSessCount -gt 0) { ' ｜ ⚠ 已暂停会话队列 ' + $pausedSessCount + ' 个（用 queue list 查看）' } else { '' }))
     $out += '最近 5 条：'
     if ($briefLines.Count -gt 0) { $out += $briefLines } else { $out += '  （暂无）' }
     Write-Output ($out -join "`r`n")
@@ -1476,7 +2382,7 @@ function Invoke-Status {
     hubRoot = $script:HubRoot
     paused  = (Test-Pause)
     daemon  = $dh
-    queue   = [ordered]@{ inbox = $inboxCount; processing = $procCount; failed = $failCount }
+    queue   = [ordered]@{ inbox = $inboxCount; processing = $procCount; failed = $failCount; pausedSessions = $pausedSessCount }
     recent  = $recent
     me      = $(if ($env:AGENT_BUS_AGENT) { $env:AGENT_BUS_AGENT } else { $env:AGENT_MSG_FROM })
   }))
@@ -1485,12 +2391,14 @@ function Invoke-Status {
 # ============ main ============
 try {
   switch ($Command) {
-    'send'   { Invoke-Send }
+    'send'   { Invoke-Send -ActionExplicit ($PSBoundParameters.ContainsKey('Action')) }
     'lead'   { Invoke-Lead }
     'wait'   { Invoke-Wait }
     'result' { Invoke-Result }
     'watch'  { Invoke-Watch }
     'progress' { Invoke-Progress }
+    'queue'  { Invoke-Queue }
+    'steer'  { Invoke-Steer }
     'inbox'  { Invoke-Inbox }
     'status' { Invoke-Status }
     'sessions' { Invoke-Sessions }
