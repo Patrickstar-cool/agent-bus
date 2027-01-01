@@ -4,7 +4,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-$script:BusVersion    = '2.10.3'
+$script:BusVersion    = '2.10.4'
 $script:KnownAgents   = @('dsh', 'claude', 'codex', 'opencode')
 $script:BinDir        = $PSScriptRoot
 $script:AgentMsgPath  = Join-Path $PSScriptRoot 'agentmsg.ps1'
@@ -125,23 +125,12 @@ function Initialize-BusConfig {
   $defaultRoot = Join-Path $userHome 'agent-bus'
 
   # ---- 任务池：两个池，名字与目录都可配 ----
-  $script:WorkPoolName    = [string](Get-BusCfgValue $cfg 'pools.work.name' '任务项目')
-  $script:GeneralPoolName = [string](Get-BusCfgValue $cfg 'pools.general.name' '通用任务')
-  if ([string]::IsNullOrWhiteSpace($script:WorkPoolName) -or [string]::IsNullOrWhiteSpace($script:GeneralPoolName)) {
-    throw '配置错误：pools.work.name / pools.general.name 不能为空'
-  }
-  if ($script:WorkPoolName -eq $script:GeneralPoolName) {
-    throw '配置错误：pools.work.name 与 pools.general.name 不能相同'
-  }
-  $script:PoolNames = @($script:WorkPoolName, $script:GeneralPoolName)
-
-  # v2.10.0：原工作任务池改为「任务项目池」——支持多个项目根（pools.work.roots 数组），
-  # 项目目录可以是任意根之下的子目录（目录本身就是项目）；仍兼容旧配置的单值 pools.work.dir（视为单根）。
-  # v2.10.3（P2-1 / P2-2）：显式 roots 必须是严格 JSON 字符串数组，且与 Test-BusConfig 共用判断逻辑；
-  # pools / pools.work / pools.general / pools.general.dirs 写成非对象也一律拒绝（不再静默回退默认）。
+  # v2.10.3（P2-1 / P2-2）：pools / pools.work / pools.general / pools.general.dirs 写成非对象一律拒绝（不再静默回退默认）。
+  # v2.10.4（P2-1）：显式 name 为 null/非字符串/空串、非字符串路径、非对象配置节与 Test-BusConfig 同口径直接拒。
   $workRoots = @()
   $rootsMode = $false
   $workCfgObj = $null
+  $generalCfgObj = $null
   if ($cfg) {
     $poolsPropCfg = $cfg.PSObject.Properties['pools']
     if ($poolsPropCfg) {
@@ -155,13 +144,54 @@ function Initialize-BusConfig {
       $generalPropCfg = $poolsObjCfg.PSObject.Properties['general']
       if ($generalPropCfg) {
         if (-not (Test-BusJsonObject $generalPropCfg.Value)) { throw '配置错误：pools.general 必须是 JSON 对象' }
-        $dirsPropCfg = $generalPropCfg.Value.PSObject.Properties['dirs']
+        $generalCfgObj = $generalPropCfg.Value
+        $dirsPropCfg = $generalCfgObj.PSObject.Properties['dirs']
         if ($dirsPropCfg -and (-not (Test-BusJsonObject $dirsPropCfg.Value))) {
           throw '配置错误：pools.general.dirs 必须是 JSON 对象'
         }
       }
     }
   }
+  # v2.10.4（P2-1）：timeouts / opencode / session / queue / monitor / guard / memory 显式存在且非 null 时必须是 JSON 对象
+  if ($cfg) {
+    foreach ($objKeyCfg in @('timeouts', 'opencode', 'session', 'queue', 'monitor', 'guard', 'memory')) {
+      $objPropCfg = $cfg.PSObject.Properties[$objKeyCfg]
+      if ($objPropCfg -and ($null -ne $objPropCfg.Value) -and (-not (Test-BusJsonObject $objPropCfg.Value))) {
+        throw ("配置错误：{0} 必须是 JSON 对象" -f $objKeyCfg)
+      }
+    }
+  }
+  $script:WorkPoolName = '任务项目'
+  if ($workCfgObj) {
+    $workNamePropCfg = $workCfgObj.PSObject.Properties['name']
+    if ($workNamePropCfg) {
+      if (($workNamePropCfg.Value -isnot [string]) -or [string]::IsNullOrWhiteSpace([string]$workNamePropCfg.Value)) {
+        throw '配置错误：pools.work.name 必须是非空字符串'
+      }
+      $script:WorkPoolName = [string]$workNamePropCfg.Value
+    }
+  }
+  $script:GeneralPoolName = '通用任务'
+  if ($generalCfgObj) {
+    $generalNamePropCfg = $generalCfgObj.PSObject.Properties['name']
+    if ($generalNamePropCfg) {
+      if (($generalNamePropCfg.Value -isnot [string]) -or [string]::IsNullOrWhiteSpace([string]$generalNamePropCfg.Value)) {
+        throw '配置错误：pools.general.name 必须是非空字符串'
+      }
+      $script:GeneralPoolName = [string]$generalNamePropCfg.Value
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace($script:WorkPoolName) -or [string]::IsNullOrWhiteSpace($script:GeneralPoolName)) {
+    throw '配置错误：pools.work.name / pools.general.name 不能为空'
+  }
+  if ($script:WorkPoolName -eq $script:GeneralPoolName) {
+    throw '配置错误：pools.work.name 与 pools.general.name 不能相同'
+  }
+  $script:PoolNames = @($script:WorkPoolName, $script:GeneralPoolName)
+
+  # v2.10.0：原工作任务池改为「任务项目池」——支持多个项目根（pools.work.roots 数组），
+  # 项目目录可以是任意根之下的子目录（目录本身就是项目）；仍兼容旧配置的单值 pools.work.dir（视为单根）。
+  # v2.10.3（P2-1 / P2-2）：显式 roots 必须是严格 JSON 字符串数组，且与 Test-BusConfig 共用判断逻辑。
   $rootsExplicit = $false
   if ($workCfgObj) {
     $rootsPropCfg = $workCfgObj.PSObject.Properties['roots']
@@ -179,6 +209,10 @@ function Initialize-BusConfig {
   if (-not $rootsExplicit) {
     $dirPropCfg = if ($workCfgObj) { $workCfgObj.PSObject.Properties['dir'] } else { $null }
     if ($dirPropCfg) {
+      # v2.10.4（P2-1）：无有效 roots 时 dir 必须是字符串（拒绝对象/数字/布尔/数组强转怪路径）
+      if ($dirPropCfg.Value -isnot [string]) {
+        throw '配置错误：pools.work.dir 必须是字符串路径（写目录，或改用 pools.work.roots）'
+      }
       $dirRawCfg = [string]$dirPropCfg.Value
       if ([string]::IsNullOrWhiteSpace($dirRawCfg)) { throw '配置错误：pools.work.dir 不能为空（写目录，或改用 pools.work.roots）' }
       $singleRoot = Normalize-BusPath $dirRawCfg
@@ -197,7 +231,13 @@ function Initialize-BusConfig {
     $v = ''
     if ($generalCfg) {
       $prop = $generalCfg.PSObject.Properties[$a]
-      if ($prop) { $v = [string]$prop.Value }
+      if ($prop) {
+        # v2.10.4（P2-1）：dirs.<agent> 必须是字符串（拒绝对象/数字/布尔/数组）；空串仍按原逻辑回退默认目录
+        if ($prop.Value -isnot [string]) {
+          throw ("配置错误：pools.general.dirs.{0} 必须是字符串路径（或留空字符串回退默认目录）" -f $a)
+        }
+        $v = [string]$prop.Value
+      }
     }
     if ([string]::IsNullOrWhiteSpace($v)) { $v = Join-Path $defaultRoot $a }
     $generalMap[$a] = Normalize-BusPath $v
@@ -205,11 +245,26 @@ function Initialize-BusConfig {
   $script:GeneralPoolDirs = $generalMap
 
   # ---- Agent 名单（决定 -From / -To 的合法取值） ----
-  $agentsRaw = @(Get-BusCfgValue $cfg 'agents' $known)
+  # v2.10.4（P2-1）：显式 agents 必须是字符串数组（拒绝字符串/对象/数字/数组项非字符串），与 Test-BusConfig 同口径
+  $agentsPropCfg = if ($cfg) { $cfg.PSObject.Properties['agents'] } else { $null }
+  if ($agentsPropCfg) {
+    $agentsValCfg = $agentsPropCfg.Value
+    if (($null -eq $agentsValCfg) -or ($agentsValCfg -isnot [System.Array])) {
+      throw '配置错误：agents 必须是字符串数组（例如 ["dsh","claude","codex","opencode"]）'
+    }
+    $agentsRaw = @($agentsValCfg)
+  } else {
+    $agentsRaw = @($known)
+  }
   $agents = @()
   foreach ($a in $agentsRaw) {
+    if ($a -isnot [string]) {
+      throw '配置错误：agents 数组项必须是字符串'
+    }
     $n = ([string]$a).Trim().ToLowerInvariant()
-    if ([string]::IsNullOrWhiteSpace($n)) { continue }
+    if ([string]::IsNullOrWhiteSpace($n)) {
+      throw '配置错误：agents 数组项不能为空'
+    }
     if ($known -notcontains $n) {
       throw ("配置错误：未知 Agent '{0}'，只允许 {1}" -f $a, ($known -join ' / '))
     }
@@ -219,8 +274,12 @@ function Initialize-BusConfig {
   $script:Agents = $agents
   $script:AgentsHint = ($script:Agents -join ' / ')
 
-  # ---- 人类控制台 / 档案目录（可选，留空表示只用总线本身） ----
-  $hub = [string](Get-BusCfgValue $cfg 'hubDir' '')
+  # ---- 人类控制台 / 档案目录（可选，留空或 null 表示只用总线本身） ----
+  $hubPropCfg = if ($cfg) { $cfg.PSObject.Properties['hubDir'] } else { $null }
+  if ($hubPropCfg -and ($null -ne $hubPropCfg.Value) -and ($hubPropCfg.Value -isnot [string])) {
+    throw '配置错误：hubDir 必须是字符串路径（或留空字符串 "" / null）'
+  }
+  $hub = if ($hubPropCfg -and ($null -ne $hubPropCfg.Value)) { [string]$hubPropCfg.Value } else { '' }
   $script:HubRoot = if ([string]::IsNullOrWhiteSpace($hub)) { '' } else { Normalize-BusPath $hub }
 
   # ---- 单轮时限：默认按收件方，可被配置覆盖 ----
@@ -1353,12 +1412,23 @@ function Test-BusConfig {
   $enabledAgents = @($knownAgents)
   $agProp = $cfg.PSObject.Properties['agents']
   if ($agProp) {
-    if ($null -eq $agProp.Value -or ($agProp.Value -is [string]) -or ($agProp.Value -is [ValueType])) {
+    if (($null -eq $agProp.Value) -or ($agProp.Value -isnot [System.Array])) {
       $errors.Add('bus.config.json 的 agents 必须是非空数组（例如 ["dsh","claude","codex","opencode"]）')
     } else {
       $agList = @()
+      $agIdx = 0
       foreach ($a in @($agProp.Value)) {
+        $agIdx++
+        if ($a -isnot [string]) {
+          $aType = if ($null -eq $a) { 'null' } else { $a.GetType().Name }
+          $errors.Add(("bus.config.json 的 agents 第 {0} 项必须是字符串（当前类型：{1}）" -f $agIdx, $aType))
+          continue
+        }
         $n = ([string]$a).Trim().ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($n)) {
+          $errors.Add(("bus.config.json 的 agents 第 {0} 项不能为空" -f $agIdx))
+          continue
+        }
         if ($knownAgents -notcontains $n) {
           $errors.Add(("bus.config.json 的 agents 包含未知 Agent '{0}'（只允许 {1}）" -f [string]$a, ($knownAgents -join ' / ')))
         } elseif ($agList -notcontains $n) {
@@ -1386,9 +1456,14 @@ function Test-BusConfig {
         } else {
           $workObj = $workProp.Value
           & $checkAllowed $workObj 'pools.work' @('name', 'dir', 'roots')
-          if ($workObj.PSObject.Properties['name']) {
-            $wName = [string]$workObj.name
-            if ([string]::IsNullOrWhiteSpace($wName)) { $errors.Add('bus.config.json 的 pools.work.name 不能为空') }
+          $workNameProp = $workObj.PSObject.Properties['name']
+          if ($workNameProp) {
+            # v2.10.4（P2-1）：显式 name 为 null/非字符串/空串都报错，与 Initialize-BusConfig 同口径
+            if (($workNameProp.Value -isnot [string]) -or [string]::IsNullOrWhiteSpace([string]$workNameProp.Value)) {
+              $errors.Add('bus.config.json 的 pools.work.name 必须是非空字符串')
+            } else {
+              $wName = [string]$workNameProp.Value
+            }
           }
           $rootsDeclared = $false
           $rootsProp = $workObj.PSObject.Properties['roots']
@@ -1411,10 +1486,14 @@ function Test-BusConfig {
               # v2.10.3（P2-1）：roots 有效时以 roots 为准，dir（包括空串）一律忽略，与 Initialize-BusConfig 同口径
               $warnings.Add('bus.config.json 同时配置了 pools.work.roots 与 pools.work.dir，以 roots 为准（dir 将被忽略）')
             } else {
-              $wd = [string]$workObj.dir
-              if ([string]::IsNullOrWhiteSpace($wd)) {
+              $wdProp = $workObj.PSObject.Properties['dir']
+              # v2.10.4（P2-1）：无有效 roots 时 dir 必须是字符串（拒绝对象/数字/布尔/数组）
+              if ($wdProp.Value -isnot [string]) {
+                $errors.Add('bus.config.json 的 pools.work.dir 必须是字符串路径')
+              } elseif ([string]::IsNullOrWhiteSpace([string]$wdProp.Value)) {
                 $errors.Add('bus.config.json 的 pools.work.dir 不能为空')
               } else {
+                $wd = [string]$wdProp.Value
                 $wDirNorm = Normalize-BusPath $wd
                 if ($wRootNorms -notcontains $wDirNorm) { $wRootNorms += $wDirNorm }
                 if (-not (Test-Path -LiteralPath $wDirNorm -PathType Container)) {
@@ -1432,19 +1511,31 @@ function Test-BusConfig {
         } else {
           $genObj = $genProp.Value
           & $checkAllowed $genObj 'pools.general' @('name', 'dirs')
-          if ($genObj.PSObject.Properties['name']) {
-            $gName = [string]$genObj.name
-            if ([string]::IsNullOrWhiteSpace($gName)) { $errors.Add('bus.config.json 的 pools.general.name 不能为空') }
+          $genNameProp = $genObj.PSObject.Properties['name']
+          if ($genNameProp) {
+            # v2.10.4（P2-1）：显式 name 为 null/非字符串/空串都报错，与 Initialize-BusConfig 同口径
+            if (($genNameProp.Value -isnot [string]) -or [string]::IsNullOrWhiteSpace([string]$genNameProp.Value)) {
+              $errors.Add('bus.config.json 的 pools.general.name 必须是非空字符串')
+            } else {
+              $gName = [string]$genNameProp.Value
+            }
           }
-          $gDirs = if ($genObj.PSObject.Properties['dirs']) { $genObj.dirs } else { $null }
-          if ($null -ne $gDirs) {
-            if (-not (Test-BusJsonObject $gDirs)) {
+          # v2.10.4（P2-1）：按属性是否存在判断（与 workProp/genProp 同写法）；显式 "dirs": null 报配置 error
+          $gDirsProp = $genObj.PSObject.Properties['dirs']
+          if ($gDirsProp) {
+            if (-not (Test-BusJsonObject $gDirsProp.Value)) {
               $errors.Add('bus.config.json 的 pools.general.dirs 必须是 JSON 对象')
             } else {
+              $gDirs = $gDirsProp.Value
               & $checkAllowed $gDirs 'pools.general.dirs' $knownAgents
               foreach ($ka in $knownAgents) {
                 $dp = $gDirs.PSObject.Properties[$ka]
                 if (-not $dp) { continue }
+                # v2.10.4（P2-1）：dirs.<agent> 必须是字符串（拒绝对象/数字/布尔/数组）；空串仍 warning 回退默认目录
+                if ($dp.Value -isnot [string]) {
+                  $errors.Add(("bus.config.json 的 pools.general.dirs.{0} 必须是字符串路径（或留空字符串回退默认目录）" -f $ka))
+                  continue
+                }
                 $gd = [string]$dp.Value
                 if ([string]::IsNullOrWhiteSpace($gd)) {
                   if ($enabledAgents -contains $ka) { $warnings.Add(("bus.config.json 的 pools.general.dirs.{0} 为空，将回退默认目录" -f $ka)) }
@@ -1483,133 +1574,161 @@ function Test-BusConfig {
 
   # timeouts
   $toProp = $cfg.PSObject.Properties['timeouts']
-  if ($toProp -and $toProp.Value) {
-    & $checkAllowed $toProp.Value 'timeouts' $knownAgents
-    foreach ($ka in $knownAgents) {
-      $tp = $toProp.Value.PSObject.Properties[$ka]
-      if (-not $tp) { continue }
-      $tv = 0
-      if (-not (Test-BusJsonInt $tp.Value ([ref]$tv))) {
-        $errors.Add(("bus.config.json 的 timeouts.{0} 必须是整数（当前：'{1}'）" -f $ka, [string]$tp.Value))
-      } elseif ($tv -lt 1 -or $tv -gt $script:MaxTimeoutMinutes) {
-        $warnings.Add(("bus.config.json 的 timeouts.{0}={1} 超出允许范围（1..{2} 分钟）" -f $ka, $tv, $script:MaxTimeoutMinutes))
+  if ($toProp -and $null -ne $toProp.Value) {
+    if (-not (Test-BusJsonObject $toProp.Value)) {
+      $errors.Add('bus.config.json 的 timeouts 必须是 JSON 对象')
+    } else {
+      & $checkAllowed $toProp.Value 'timeouts' $knownAgents
+      foreach ($ka in $knownAgents) {
+        $tp = $toProp.Value.PSObject.Properties[$ka]
+        if (-not $tp) { continue }
+        $tv = 0
+        if (-not (Test-BusJsonInt $tp.Value ([ref]$tv))) {
+          $errors.Add(("bus.config.json 的 timeouts.{0} 必须是整数（当前：'{1}'）" -f $ka, [string]$tp.Value))
+        } elseif ($tv -lt 1 -or $tv -gt $script:MaxTimeoutMinutes) {
+          $warnings.Add(("bus.config.json 的 timeouts.{0}={1} 超出允许范围（1..{2} 分钟）" -f $ka, $tv, $script:MaxTimeoutMinutes))
+        }
       }
     }
   }
 
   # opencode（v2.10.0：第 4 席位执行参数）
   $ocProp = $cfg.PSObject.Properties['opencode']
-  if ($ocProp -and $ocProp.Value) {
-    & $checkAllowed $ocProp.Value 'opencode' @('model', 'cli')
-    if ($ocProp.Value.PSObject.Properties['model']) {
-      $om = [string]$ocProp.Value.model
-      if ([string]::IsNullOrWhiteSpace($om)) { $warnings.Add('bus.config.json 的 opencode.model 为空，将回退默认模型 opencode-go/deepseek-v4.1-flash') }
-    }
-    if ($ocProp.Value.PSObject.Properties['cli']) {
-      $ocli = [string]$ocProp.Value.cli
-      # v2.10.1（P2）：cli 留空 = 允许自动查找，不再报 warning
-      if ((-not [string]::IsNullOrWhiteSpace($ocli)) -and (-not (Test-Path -LiteralPath $ocli -PathType Leaf))) { $warnings.Add(("bus.config.json 的 opencode.cli 文件不存在：{0}" -f $ocli)) }
+  if ($ocProp -and $null -ne $ocProp.Value) {
+    if (-not (Test-BusJsonObject $ocProp.Value)) {
+      $errors.Add('bus.config.json 的 opencode 必须是 JSON 对象')
+    } else {
+      & $checkAllowed $ocProp.Value 'opencode' @('model', 'cli')
+      if ($ocProp.Value.PSObject.Properties['model']) {
+        $om = [string]$ocProp.Value.model
+        if ([string]::IsNullOrWhiteSpace($om)) { $warnings.Add('bus.config.json 的 opencode.model 为空，将回退默认模型 opencode-go/deepseek-v4.1-flash') }
+      }
+      if ($ocProp.Value.PSObject.Properties['cli']) {
+        $ocli = [string]$ocProp.Value.cli
+        # v2.10.1（P2）：cli 留空 = 允许自动查找，不再报 warning
+        if ((-not [string]::IsNullOrWhiteSpace($ocli)) -and (-not (Test-Path -LiteralPath $ocli -PathType Leaf))) { $warnings.Add(("bus.config.json 的 opencode.cli 文件不存在：{0}" -f $ocli)) }
+      }
     }
   }
 
   # session
   $sessProp = $cfg.PSObject.Properties['session']
-  if ($sessProp -and $sessProp.Value) {
-    & $checkAllowed $sessProp.Value 'session' @('warnTurns', 'autoNewTurns')
-    $wt = $script:SessionWarnTurn; $at = $script:SessionAutoNewTurn
-    $wtProp = $sessProp.Value.PSObject.Properties['warnTurns']
-    if ($wtProp) {
-      $v = 0
-      if (-not (Test-BusJsonInt $wtProp.Value ([ref]$v)) -or $v -lt 1) {
-        $warnings.Add(("bus.config.json 的 session.warnTurns 必须是 >=1 的整数（当前：'{0}'），将回退默认值" -f [string]$wtProp.Value))
-      } else { $wt = $v }
-    }
-    $atProp = $sessProp.Value.PSObject.Properties['autoNewTurns']
-    if ($atProp) {
-      $v = 0
-      if (-not (Test-BusJsonInt $atProp.Value ([ref]$v)) -or $v -lt 0) {
-        $warnings.Add(("bus.config.json 的 session.autoNewTurns 必须是 >=0 的整数（0=关闭，当前：'{0}'），将回退默认值" -f [string]$atProp.Value))
-      } else { $at = $v }
-    }
-    if ($at -ge 1 -and $wt -gt $at) {
-      $warnings.Add(("bus.config.json 的 session.warnTurns（{0}）大于 autoNewTurns（{1}），建议 warnTurns <= autoNewTurns" -f $wt, $at))
+  if ($sessProp -and $null -ne $sessProp.Value) {
+    if (-not (Test-BusJsonObject $sessProp.Value)) {
+      $errors.Add('bus.config.json 的 session 必须是 JSON 对象')
+    } else {
+      & $checkAllowed $sessProp.Value 'session' @('warnTurns', 'autoNewTurns')
+      $wt = $script:SessionWarnTurn; $at = $script:SessionAutoNewTurn
+      $wtProp = $sessProp.Value.PSObject.Properties['warnTurns']
+      if ($wtProp) {
+        $v = 0
+        if (-not (Test-BusJsonInt $wtProp.Value ([ref]$v)) -or $v -lt 1) {
+          $warnings.Add(("bus.config.json 的 session.warnTurns 必须是 >=1 的整数（当前：'{0}'），将回退默认值" -f [string]$wtProp.Value))
+        } else { $wt = $v }
+      }
+      $atProp = $sessProp.Value.PSObject.Properties['autoNewTurns']
+      if ($atProp) {
+        $v = 0
+        if (-not (Test-BusJsonInt $atProp.Value ([ref]$v)) -or $v -lt 0) {
+          $warnings.Add(("bus.config.json 的 session.autoNewTurns 必须是 >=0 的整数（0=关闭，当前：'{0}'），将回退默认值" -f [string]$atProp.Value))
+        } else { $at = $v }
+      }
+      if ($at -ge 1 -and $wt -gt $at) {
+        $warnings.Add(("bus.config.json 的 session.warnTurns（{0}）大于 autoNewTurns（{1}），建议 warnTurns <= autoNewTurns" -f $wt, $at))
+      }
     }
   }
 
   # queue
   $qProp = $cfg.PSObject.Properties['queue']
-  if ($qProp -and $qProp.Value) {
-    & $checkAllowed $qProp.Value 'queue' @('pauseOnFailure', 'pauseOnWriteViolation')
-    foreach ($bk in @('pauseOnFailure', 'pauseOnWriteViolation')) {
-      $bp = $qProp.Value.PSObject.Properties[$bk]
-      if ($bp -and ($bp.Value -isnot [bool])) {
-        $warnings.Add(("bus.config.json 的 queue.{0} 必须是 JSON 布尔值 true/false（当前为 {1}：'{2}'），切勿写成带引号的字符串" -f $bk, $bp.Value.GetType().Name, [string]$bp.Value))
+  if ($qProp -and $null -ne $qProp.Value) {
+    if (-not (Test-BusJsonObject $qProp.Value)) {
+      $errors.Add('bus.config.json 的 queue 必须是 JSON 对象')
+    } else {
+      & $checkAllowed $qProp.Value 'queue' @('pauseOnFailure', 'pauseOnWriteViolation')
+      foreach ($bk in @('pauseOnFailure', 'pauseOnWriteViolation')) {
+        $bp = $qProp.Value.PSObject.Properties[$bk]
+        if ($bp -and ($bp.Value -isnot [bool])) {
+          $warnings.Add(("bus.config.json 的 queue.{0} 必须是 JSON 布尔值 true/false（当前为 {1}：'{2}'），切勿写成带引号的字符串" -f $bk, $bp.Value.GetType().Name, [string]$bp.Value))
+        }
       }
     }
   }
 
   # monitor
   $mProp = $cfg.PSObject.Properties['monitor']
-  if ($mProp -and $mProp.Value) {
-    & $checkAllowed $mProp.Value 'monitor' @('stallThresholdSeconds')
-    $sp = $mProp.Value.PSObject.Properties['stallThresholdSeconds']
-    if ($sp) {
-      $sv = 0
-      if (-not (Test-BusJsonInt $sp.Value ([ref]$sv)) -or $sv -lt 10) {
-        $warnings.Add(("bus.config.json 的 monitor.stallThresholdSeconds 必须是 >=10 的整数（当前：'{0}'），否则会静默回退默认值 90" -f [string]$sp.Value))
+  if ($mProp -and $null -ne $mProp.Value) {
+    if (-not (Test-BusJsonObject $mProp.Value)) {
+      $errors.Add('bus.config.json 的 monitor 必须是 JSON 对象')
+    } else {
+      & $checkAllowed $mProp.Value 'monitor' @('stallThresholdSeconds')
+      $sp = $mProp.Value.PSObject.Properties['stallThresholdSeconds']
+      if ($sp) {
+        $sv = 0
+        if (-not (Test-BusJsonInt $sp.Value ([ref]$sv)) -or $sv -lt 10) {
+          $warnings.Add(("bus.config.json 的 monitor.stallThresholdSeconds 必须是 >=10 的整数（当前：'{0}'），否则会静默回退默认值 90" -f [string]$sp.Value))
+        }
       }
     }
   }
 
   # guard
   $gProp = $cfg.PSObject.Properties['guard']
-  if ($gProp -and $gProp.Value) {
-    & $checkAllowed $gProp.Value 'guard' @('pingPongWindowMinutes', 'pingPongWarnCount', 'pingPongMaxCount', 'defaultBaseDriftPolicy')
-    $ppWarnVal = $script:PingPongWarnCount; $ppMaxVal = $script:PingPongMaxCount
-    $pwp = $gProp.Value.PSObject.Properties['pingPongWindowMinutes']
-    if ($pwp) {
-      $v = 0
-      if (-not (Test-BusJsonInt $pwp.Value ([ref]$v)) -or $v -lt 1) {
-        $warnings.Add(("bus.config.json 的 guard.pingPongWindowMinutes 必须是 >=1 的整数（当前：'{0}'）" -f [string]$pwp.Value))
+  if ($gProp -and $null -ne $gProp.Value) {
+    if (-not (Test-BusJsonObject $gProp.Value)) {
+      $errors.Add('bus.config.json 的 guard 必须是 JSON 对象')
+    } else {
+      & $checkAllowed $gProp.Value 'guard' @('pingPongWindowMinutes', 'pingPongWarnCount', 'pingPongMaxCount', 'defaultBaseDriftPolicy')
+      $ppWarnVal = $script:PingPongWarnCount; $ppMaxVal = $script:PingPongMaxCount
+      $pwp = $gProp.Value.PSObject.Properties['pingPongWindowMinutes']
+      if ($pwp) {
+        $v = 0
+        if (-not (Test-BusJsonInt $pwp.Value ([ref]$v)) -or $v -lt 1) {
+          $warnings.Add(("bus.config.json 的 guard.pingPongWindowMinutes 必须是 >=1 的整数（当前：'{0}'）" -f [string]$pwp.Value))
+        }
       }
-    }
-    $pwr = $gProp.Value.PSObject.Properties['pingPongWarnCount']
-    if ($pwr) {
-      $v = 0
-      if (-not (Test-BusJsonInt $pwr.Value ([ref]$v)) -or $v -lt 1) {
-        $warnings.Add(("bus.config.json 的 guard.pingPongWarnCount 必须是 >=1 的整数（当前：'{0}'）" -f [string]$pwr.Value))
-      } else { $ppWarnVal = $v }
-    }
-    $pmx = $gProp.Value.PSObject.Properties['pingPongMaxCount']
-    if ($pmx) {
-      $v = 0
-      if (-not (Test-BusJsonInt $pmx.Value ([ref]$v)) -or $v -lt 0) {
-        $warnings.Add(("bus.config.json 的 guard.pingPongMaxCount 必须是 >=0 的整数（0=关闭，当前：'{0}'）" -f [string]$pmx.Value))
-      } else { $ppMaxVal = $v }
-    }
-    if ($ppMaxVal -ge 1 -and $ppWarnVal -ge $ppMaxVal) {
-      $warnings.Add(("bus.config.json 的 guard.pingPongWarnCount（{0}）不小于 pingPongMaxCount（{1}），预警不会先于熔断触发" -f $ppWarnVal, $ppMaxVal))
-    }
-    $dp = $gProp.Value.PSObject.Properties['defaultBaseDriftPolicy']
-    if ($dp) {
-      $ds = if ($dp.Value -is [string]) { $dp.Value.Trim().ToLowerInvariant() } else { '' }
-      if (@('warn', 'block') -notcontains $ds) {
-        $warnings.Add(("bus.config.json 的 guard.defaultBaseDriftPolicy 只允许 warn / block（当前：'{0}'）" -f [string]$dp.Value))
+      $pwr = $gProp.Value.PSObject.Properties['pingPongWarnCount']
+      if ($pwr) {
+        $v = 0
+        if (-not (Test-BusJsonInt $pwr.Value ([ref]$v)) -or $v -lt 1) {
+          $warnings.Add(("bus.config.json 的 guard.pingPongWarnCount 必须是 >=1 的整数（当前：'{0}'）" -f [string]$pwr.Value))
+        } else { $ppWarnVal = $v }
+      }
+      $pmx = $gProp.Value.PSObject.Properties['pingPongMaxCount']
+      if ($pmx) {
+        $v = 0
+        if (-not (Test-BusJsonInt $pmx.Value ([ref]$v)) -or $v -lt 0) {
+          $warnings.Add(("bus.config.json 的 guard.pingPongMaxCount 必须是 >=0 的整数（0=关闭，当前：'{0}'）" -f [string]$pmx.Value))
+        } else { $ppMaxVal = $v }
+      }
+      if ($ppMaxVal -ge 1 -and $ppWarnVal -ge $ppMaxVal) {
+        $warnings.Add(("bus.config.json 的 guard.pingPongWarnCount（{0}）不小于 pingPongMaxCount（{1}），预警不会先于熔断触发" -f $ppWarnVal, $ppMaxVal))
+      }
+      $dp = $gProp.Value.PSObject.Properties['defaultBaseDriftPolicy']
+      if ($dp) {
+        $ds = if ($dp.Value -is [string]) { $dp.Value.Trim().ToLowerInvariant() } else { '' }
+        if (@('warn', 'block') -notcontains $ds) {
+          $warnings.Add(("bus.config.json 的 guard.defaultBaseDriftPolicy 只允许 warn / block（当前：'{0}'）" -f [string]$dp.Value))
+        }
       }
     }
   }
 
   # memory
   $memProp = $cfg.PSObject.Properties['memory']
-  if ($memProp -and $memProp.Value) {
-    & $checkAllowed $memProp.Value 'memory' @('maxHardBytes')
-    $mhp = $memProp.Value.PSObject.Properties['maxHardBytes']
-    if ($mhp) {
-      $mv = 0
-      if (-not (Test-BusJsonInt $mhp.Value ([ref]$mv)) -or $mv -lt 128 -or $mv -gt 16384) {
-        $warnings.Add(("bus.config.json 的 memory.maxHardBytes 必须是 128..16384 的整数（当前：'{0}'）" -f [string]$mhp.Value))
-      } elseif ($mv -gt 4096) {
-        $warnings.Add(("bus.config.json 的 memory.maxHardBytes={0} 偏大，硬口径记忆建议控制在 1024 字节以内以防膨胀上下文" -f $mv))
+  if ($memProp -and $null -ne $memProp.Value) {
+    if (-not (Test-BusJsonObject $memProp.Value)) {
+      $errors.Add('bus.config.json 的 memory 必须是 JSON 对象')
+    } else {
+      & $checkAllowed $memProp.Value 'memory' @('maxHardBytes')
+      $mhp = $memProp.Value.PSObject.Properties['maxHardBytes']
+      if ($mhp) {
+        $mv = 0
+        if (-not (Test-BusJsonInt $mhp.Value ([ref]$mv)) -or $mv -lt 128 -or $mv -gt 16384) {
+          $warnings.Add(("bus.config.json 的 memory.maxHardBytes 必须是 128..16384 的整数（当前：'{0}'）" -f [string]$mhp.Value))
+        } elseif ($mv -gt 4096) {
+          $warnings.Add(("bus.config.json 的 memory.maxHardBytes={0} 偏大，硬口径记忆建议控制在 1024 字节以内以防膨胀上下文" -f $mv))
+        }
       }
     }
   }
@@ -2652,9 +2771,13 @@ function Get-HallSubdirInfo {
 
 function Get-HallSubdirRejectMessage {
   # v2.10.3（P2-3）：项目池拒绝门厅子目录时的统一文案；DSH 通用池按已登记工作区判定，不能再说“通用池只接受门厅目录本身”。
-  param([string]$Seat, [string]$HallDir)
-  if ($Seat -eq 'dsh') {
-    return ("该目录位于 dsh 的通用任务门厅目录（{0}）之内；不能作为任务项目池 -Cwd（DSH 例外：通用任务池按 DSH 已登记工作区判定，已登记时请把池名写「{1}」），任务项目请改选项目文件夹" -f $HallDir, $script:GeneralPoolName)
+  # v2.10.4（P2-3）：按收件方 $To 分流——仅发给 DSH 时提示 DSH 例外；发给 Claude/Codex/opencode 指向别席位门厅子目录时明确不可作为其 -Cwd。
+  param([string]$Seat, [string]$HallDir, [string]$To = '')
+  if ($To -eq 'dsh') {
+    return ("该目录位于 {0} 的通用任务门厅目录（{1}）之内；不能作为任务项目池 -Cwd（DSH 例外：若已登记为 DSH 工作区，通用任务池允许，但任务项目池仍拒），任务项目请改选项目文件夹" -f $Seat, $HallDir)
+  }
+  if ($To -and ($To -ne $Seat)) {
+    return ("该目录位于 {0} 的通用任务门厅目录（{1}）之内；该门厅子目录不能作为 {2} 的 -Cwd（通用任务池只接受各席位自己的门厅目录本身，DSH 按已登记工作区判定），请改用 {2} 自己的门厅目录或任务项目目录" -f $Seat, $HallDir, $To)
   }
   return ("该目录位于 {0} 的通用任务门厅目录（{1}）之内；门厅子目录不能作为 -Cwd（通用任务池只接受门厅目录本身 {1}），请改用门厅目录本身或任务项目目录" -f $Seat, $HallDir)
 }
@@ -2754,13 +2877,17 @@ function Test-BusPoolTarget {
       $gdir = [string]$script:GeneralPoolDirs[$seat]
       if ([string]::IsNullOrWhiteSpace($gdir)) { continue }
       if ($t -ieq $gdir) {
+        # v2.10.4（P2-3）：精确命中他席位门厅且收件方不是该席位也不是 DSH 时，不再建议改写「通用任务」（照改仍会失败）
+        if ($To -and ($To -ne $seat) -and ($To -ne 'dsh')) {
+          return ("该目录属于 {0} 的通用任务门厅目录（{1}），不能派给 {2}（{2} 的通用任务只能落在自己的门厅目录本身）；请改用 {2} 自己的门厅目录或任务项目目录" -f $seat, $gdir, $To)
+        }
         if ($seat -eq 'dsh') {
           return ("该目录是 dsh 的通用任务门厅目录，池名应写「{0}」（且目录须为 DSH 已登记工作区），当前写的是「{1}」" -f $script:GeneralPoolName, $Pool)
         }
         return ("该目录是 {0} 的通用任务门厅目录，池名应写「{1}」，当前写的是「{2}」" -f $seat, $script:GeneralPoolName, $Pool)
       }
       if (Test-NormalizedPathWithinBase $t $gdir) {
-        return (Get-HallSubdirRejectMessage -Seat $seat -HallDir $gdir)
+        return (Get-HallSubdirRejectMessage -Seat $seat -HallDir $gdir -To $To)
       }
       if (Test-NormalizedPathWithinBase $gdir $t) {
         return ("该目录包含 {0} 的通用任务门厅目录（{1}），与通用任务池目录重叠，不能作为任务项目池 -Cwd；请改选更具体的项目文件夹" -f $seat, $gdir)
@@ -2832,7 +2959,7 @@ function Get-BusCwdBlockMessage {
     if ($To -eq 'dsh') {
       return ("发给 DSH 的目录不在 DSH 已登记工作区里：{0}。请先在 DSH 中打开该目录登记为工作区后再派单" -f $n)
     }
-    return (Get-HallSubdirRejectMessage -Seat $hallSub.Seat -HallDir $hallSub.HallDir)
+    return (Get-HallSubdirRejectMessage -Seat $hallSub.Seat -HallDir $hallSub.HallDir -To $To)
   }
   foreach ($seat in @($script:GeneralPoolDirs.Keys)) {
     $gdir = [string]$script:GeneralPoolDirs[$seat]

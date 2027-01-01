@@ -1,4 +1,4 @@
-# v2.10.3 — full audit P2 closure
+# v2.10.4 — independent audit P2 closure
 
 ## 中文
 
@@ -19,17 +19,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 - Windows 10 / 11，PowerShell 5.1 或 7
 - 至少一个：Claude Code CLI、Codex CLI（+ Python 3）、DSH 桌面端（需配套插件 [dsh-external-dispatch](https://github.com/Patrickstar-cool/dsh-external-dispatch)）、opencode（桌面版自带 `opencode-cli` 或 PATH 中可执行）
 
-### 相对 v2.10.2 的修复（2027-01-01 全量体检 8 项 P2）
+### 相对 v2.10.3 的修复（2027-01-01 Antigravity 独立体检 6 项 P2）
 
-- **配置加载/校验严格化**：`pools.work.roots` 必须是 JSON 字符串数组（对象、数字、布尔、嵌套数组、空项、空数组一律报错）；`pools` / `pools.work` / `pools.general` / `pools.general.dirs` 非对象报配置错误；`roots` 有效时 `dir`（含空串）被忽略并给 warning，无 `roots` 时空 `dir` 仍报错；加载器、校验器与守护热重载共用同一判断逻辑。
-- **DSH 门厅子目录例外**：`preflight` 与 `send` 统一按真实规则判定——DSH 已登记工作区走通用任务池（包括其门厅子目录）；项目池拒绝门厅子目录的报错文案不再声称“通用池只接受门厅目录本身”。
-- **不再输出会二次失败的“修正后的首行”**：门厅子目录、门厅祖先、项目根自身、未登记 DSH 目录等非法 cwd 情形前置报具体目录错误；只有存在合法池时才给出必然能通过 `send` 的首行候选。
-- **任务板对齐**：`agentbus-board.ps1` 对“等 X + 显式 msgId”与 `stage-plan` 一致（非空 `msgId` 视为已派单，承认 `queued/running/dispatching`）。
-- **看板 `recalled` 下拉**：状态筛选补「已撤回」option，`validStatus` 的每个值都有对应下拉项；旧 `#pool=工作任务` 仍安全回落 `all`。
-- **活跃文档补齐**：`docs/PROTOCOL.md`、`docs/TROUBLESHOOTING.md` 及英文对应文档补 opencode 默认 90 分钟、steer 与阶段交卷边界；README、CONFIG、技能同步更新。
-- **备份/回滚边界**：新版本备份 manifest 的 `backupFile` 统一为 `files\NN_...` 单反斜杠；历史备份不改；回滚注意事项写入文档（v2.10.0 旧配置目录已删、回退不自动删新增 `run-opencode.ps1`/`opencode\`、第 18 条为会话重放补备份、opensource-sync 仅含 CHANGELOG）。
+- **配置加载/校验补齐严格类型**：`pools.general.dirs: null` 在 `Test-BusConfig` 报配置 error（不再出现 `doctor valid=true` 但新进程加载崩溃）；显式 `pools.work.name` / `pools.general.name` 为 null/非字符串/空串、`agents` 非字符串数组或数组项非字符串时加载器与校验器同口径报错；无有效 `roots` 时 `pools.work.dir` 与 `pools.general.dirs.<agent>` 必须是字符串（`dirs.<agent>: ""` 仍 warning 回退默认、`hubDir: null` 仍合法）；`timeouts` / `opencode` / `session` / `queue` / `monitor` / `guard` / `memory` 显式存在且非 null 时必须是 JSON 对象。
+- **「等 X」查被等席位的派单证据**：`agentbus-stage-plan.ps1` 与 `agentbus-board.ps1` 不再拿等待者自己的 `msgId` 顶替——检查计划中同有效 `taskTag`、`dispatch != not_needed` 且 `agent`/`id` 命中 `X` 的角色是否有非空 `msgId`，或总线存在发给 `X` 的 `queued/running/dispatching` 同标签消息。
+- **门厅子目录报错按收件方分流**：仅发给 DSH（`To=dsh`）时提示“DSH 例外：若已登记为 DSH 工作区，通用任务池允许，但任务项目池仍拒”；发给 Claude/Codex/opencode 指向别席位门厅子目录时明确该子目录不能作为其 `-Cwd`；精确命中他席位门厅且收件方不是该席位也不是 DSH 时，直接说明该目录属于该席位门厅、不能派给当前收件方，不再误导改写「通用任务」。
+- **`preflight` 传 `-Pool` 输出修正**：非法门厅子目录 + `-Pool` 时错误去重（不再打印两条完全一样的报错）；使用 `-Pool/-Target` 自动写首行且预检通过时不再多印“修正后的首行”；删除未使用的死变量 `$hallSubInfo`。
+- **看板 `recalled` 卡片样式**：`card(it)` 为 `it.status === 'recalled'` 显式映射为 `queued` 灰底样式，不再落入 `corrupt` 紫色损坏样式；看板版本仍 `v0.4.3`。
+- **文档清理**：README 引用块断行修正；AGENTS 措辞修正；v2.10.3 验收记录“13 文件（实为 12 文件）”不改历史报告，在 v2.10.4 验收记录注明勘误。
 
-> v2.10.0–v2.10.2 的新增（opencode 第四席位、任务项目池、按需派单、配置热重载、权限默认拒绝与终态重扫保护等）继续保留，详见 `docs/CHANGELOG.md`。
+> v2.10.0–v2.10.3 的新增（opencode 第四席位、任务项目池、按需派单、配置热重载与严格类型、DSH 门厅子目录例外、权限默认拒绝与终态重扫保护等）继续保留，详见 `docs/CHANGELOG.md`。
 
 ### 升级
 
@@ -52,19 +51,18 @@ cd agent-bus
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-Requirements: Windows 10/11, PowerShell 5.1+, and at least one agent CLI (Claude Code, Codex + Python 3, DSH desktop with the companion plugin, or opencode desktop/CLI). State lives in `%USERPROFILE%\.agent-bus`; upgrades never touch it.
+Requirements: Windows 10/11, PowerShell 5.1+, and at least one agent CLI (Claude Code CLI, Codex + Python 3, DSH desktop with the companion plugin, or opencode desktop/CLI). State lives in `%USERPROFILE%\.agent-bus`; upgrades never touch it.
 
-### Fixed since v2.10.2 (full audit, 8 P2 items)
+### Fixed since v2.10.3 (independent audit, 6 P2 items)
 
-- **Strict, unified config validation**: `pools.work.roots` must be a JSON array of non-empty strings (objects, numbers, booleans, nested arrays, empty items and an empty array are errors); `pools` / `pools.work` / `pools.general` / `pools.general.dirs` must be JSON objects; when `roots` is valid it wins and `dir` (including an empty string) is ignored with a warning, while an empty `dir` without `roots` still errors. Loader, validator and daemon hot reload share the same logic.
-- **DSH hall-subdirectory exception**: `preflight` and `send` now agree — a registered DSH workspace is valid for the general pool (including a hall subdirectory); the task-project pool error no longer claims the general pool only accepts the hall directory itself for DSH.
-- **No self-defeating "corrected first line"**: invalid cwd cases (hall subdirectories, hall ancestors, the project root itself, unregistered DSH directories) are reported up front with the concrete directory error; a first-line candidate is only printed when a legal pool exists.
-- **Board alignment**: `agentbus-board.ps1` matches `stage-plan` on "等 X" + explicit `msgId` (non-empty `msgId` counts as dispatched) and recognizes `queued` / `running` / `dispatching`.
-- **Dashboard `recalled` filter**: the status dropdown includes `recalled` ("已撤回") so every normalized value has a matching option; old `#pool=工作任务` still falls back to `all`.
-- **Docs parity**: `docs/PROTOCOL.md`, `docs/TROUBLESHOOTING.md` and their English editions now cover opencode's 90-minute default, steer fallback and stage hand-in boundary; README, CONFIG and the skill are updated too.
-- **Backup/rollback hygiene**: new backup manifests use normalized `files\NN_...` paths; historical backups are untouched; rollback caveats are documented (the deleted legacy work directory in the v2.10.0 backup, new files not removed by rollback, the replayed backup item, and the CHANGELOG-only opensource-sync backup).
+- **Strict config types completed**: explicit `pools.general.dirs: null` is now a config error in `Test-BusConfig` (no more `doctor valid=true` while a new process crashes on load); an explicit `pools.work.name` / `pools.general.name` that is null/non-string/blank, and a non-array `agents` or non-string items, are rejected identically by the loader and validator; without a valid `roots`, `pools.work.dir` and `pools.general.dirs.<agent>` must be strings (`dirs.<agent>: ""` still warns and falls back to default, `hubDir: null` remains valid); `timeouts` / `opencode` / `session` / `queue` / `monitor` / `guard` / `memory` must be JSON objects when present and non-null.
+- **"等 X" checks the awaited seat's dispatch evidence**: `agentbus-stage-plan.ps1` and `agentbus-board.ps1` no longer substitute the waiting role's own `msgId`; they check whether the role matching `X` (same effective `taskTag`, `dispatch != not_needed`, `agent` or `id` match) has a non-empty `msgId`, or whether the bus has an active `queued/running/dispatching` message to `X` with the same tag.
+- **Hall subdirectory errors branch by recipient**: only `To=dsh` mentions the DSH exception ("registered DSH workspace is allowed by the general pool, but the task-project pool still rejects"); `To=claude|codex|opencode` pointing at a DSH hall subdirectory states plainly that it cannot be its `-Cwd`; an exact match on another seat's hall with a non-DSH recipient no longer suggests switching to the general pool (which would fail again) and instead says the directory belongs to that seat's hall.
+- **`preflight` with `-Pool` output fixes**: duplicate error messages are deduplicated; a passing preflight no longer prints a redundant "corrected first line" when `-Pool/-Target` writes it; removed the unused `$hallSubInfo` variable.
+- **Dashboard `recalled` card style**: `card(it)` maps `it.status === 'recalled'` to the grey `queued` style instead of falling through to the purple `corrupt` style; dashboard version stays `v0.4.3`.
+- **Docs cleanup**: README blockquote line break fixed; AGENTS wording fixed; the v2.10.3 acceptance record's "13 files (actually 12)" typo is not edited in place and is noted as an erratum in the v2.10.4 acceptance record.
 
-> Additions from v2.10.0–v2.10.2 (opencode fourth seat, task-project pools, on-demand dispatch, config hot reload, default-deny permissions, final rescan protection, etc.) remain in place; see `docs/CHANGELOG.md`.
+> Additions from v2.10.0–v2.10.3 (opencode fourth seat, task-project pools, on-demand dispatch, config hot reload and strict types, DSH hall-subdirectory exception, default-deny permissions, final rescan protection, etc.) remain in place; see `docs/CHANGELOG.md`.
 
 ### Upgrade
 

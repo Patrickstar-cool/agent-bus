@@ -41,7 +41,7 @@ agentmsg.ps1 send -From <claude|codex|dsh|opencode> -To <...> `
 ### 两个池与 opencode 席位（v2.10.x）
 
 - 席位名单由 `bus.config.json` 的 `agents` 决定，支持 `dsh` / `claude` / `codex` / `opencode`。
-- **任务项目池（work）**：`pools.work.roots` 是一个或多个项目根目录，任选根下的**具体项目文件夹**作 `-Cwd`。项目根本身不能直接用；席位门厅、门厅子目录、包含门厅的祖先目录都不能冒充项目目录。配置里 `roots` 必须是字符串数组、`pools`/`pools.work`/`pools.general` 必须是对象，写错类型会报配置错误。
+- **任务项目池（work）**：`pools.work.roots` 是一个或多个项目根目录，任选根下的**具体项目文件夹**作 `-Cwd`。项目根本身不能直接用；席位门厅、门厅子目录、包含门厅的祖先目录都不能冒充项目目录。配置类型在加载器、校验器与热重载三处同口径严格校验：`roots` 必须是字符串数组、`agents` 必须是字符串数组、显式池名必须是非空字符串、路径字段必须是字符串、`pools`/`pools.work`/`pools.general`/`pools.general.dirs` 必须是对象，`timeouts`/`opencode`/`session`/`queue`/`monitor`/`guard`/`memory` 必须是对象或 `null`，写错类型会报配置错误。
 - **通用任务池（general）**：Claude/Codex/opencode 只接受对应席位自己的门厅目录**本身**（精确匹配，不接受门厅子目录）；DSH 按“DSH 已登记工作区”判定，已登记的门厅子目录可以走通用池（但仍不能当项目目录）。
 - 发给 DSH 的目录两池都必须在 DSH 已登记工作区里。
 - **opencode 只读**：`OPENCODE_CONFIG` 注入权限表首条 `* deny` 默认拒绝 + `external_directory: deny`，仅放行 `read / glob / grep / skill`，不加 `--auto`；其他工具/任意 MCP 全部拒绝。只读没有 shell，无法自报 progress。

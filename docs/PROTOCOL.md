@@ -1,8 +1,8 @@
-# AGENT-BUS v2.10.3 协议说明
+# AGENT-BUS v2.10.4 协议说明
 
 > AGENT-BUS 是 Windows 本机的多 Agent 消息总线。DSH、Claude Code、Codex、opencode 等席位通过统一入口 `agentmsg.ps1` 互派任务、打回返工、提出异议、运行中引导、补充要求和查询结果；席位名单以配置为准。总线按会话串行分派，并留存全链路溯源与回执。
 >
-> 本文描述 v2.10.3 的对外协议。若本文与发布包引擎的实际校验不一致，以引擎的校验结果为准。
+> 本文描述 v2.10.4 的对外协议。若本文与发布包引擎的实际校验不一致，以引擎的校验结果为准。
 
 ## 1. 基本模型
 
@@ -258,3 +258,4 @@ agentmsg.ps1 send -From claude -To codex -Cwd C:\work\codex -Pool "<池名>" -Ta
 - `doctor` 的 `config` 节点做合法性预检：`pools.work.roots=[]`、`agents` 非法、`opencode.cli` 路径不存在、阈值冲突、字符串布尔、两池撞目录等会报错或警告。
 - v2.10.2 其他收口：`stage-plan` / `board` 的「等 X」扫描遍历全部匹配并取第一个真实席位名（混合文本先出现“等 JSON”也不会漏掉后文“等 codex”）；默认池名回退统一为 `任务项目`；看板对未知旧 hash 筛选值统一回落 `all`。
 - v2.10.3 全量体检 P2 收口：配置加载/校验严格类型统一（见 §15.1）；`preflight` 与 `Test-MsgGuard` 对非法 cwd（门厅子目录、门厅祖先、项目根自身、未登记 DSH 目录）前置报错，不再输出会二次失败的“修正后的首行”，有合法池时才给出必然通过的首行候选；`board` 的「等 X」与 `stage-plan` 对齐（角色填非空 `msgId` 视为已派单，承认 queued/running/dispatching）；看板状态下拉补 `recalled`（已撤回），旧 hash 未知值回落 `all`；活跃文档补齐 opencode 默认 90 分钟、steer 与阶段交卷边界。
+- v2.10.4 独立体检 P2 收口：配置加载/校验剩余类型边界补齐（显式 `pools.general.dirs: null`、显式 `pools.work.name`/`pools.general.name` 为 null/非字符串/空串、`agents` 非字符串数组或数组项非字符串、无有效 `roots` 时 `pools.work.dir` 与 `pools.general.dirs.<agent>` 非字符串、`timeouts`/`opencode`/`session`/`queue`/`monitor`/`guard`/`memory` 显式非 null 非对象均在加载/校验/热重载同口径报错；`dirs.<agent>: ""` 仍 warning 回退默认、`hubDir: null` 仍合法）；`stage-plan`/`board` 的「等 X」改查被等席位 X（同有效 `taskTag`、`dispatch != not_needed`、`agent`/`id` 命中）的非空 `msgId` 或总线活跃消息，不再拿等待者自身 `msgId` 顶替；门厅子目录报错按收件方 `-To` 分流（仅 `To=dsh` 提示 DSH 例外，非 DSH 收件方指向 DSH 门厅子目录明确不可用；精确命中他席位门厅且非 DSH 收件方不再建议改写通用池）；`preflight` 传 `-Pool` 时错误去重、预检通过不再多印“修正后的首行”；看板 `recalled` 卡片用 `queued` 灰底样式。

@@ -4,6 +4,15 @@
 
 格式：`版本 — 一句话结论`，下面列用户能感知的变化。
 
+## v2.10.4 — independent audit P2 closure
+
+- **Config loader/validator strictness completed**: explicit `pools.general.dirs: null` now reports a config error in `Test-BusConfig` (matching `Initialize-BusConfig`, no more `doctor valid=true` while a new process crashes); explicit `pools.work.name` / `pools.general.name` that are null/non-string/blank, non-array `agents` or non-string array items, non-string `pools.work.dir` (without valid `roots`) and `pools.general.dirs.<agent>`, and non-object `timeouts` / `opencode` / `session` / `queue` / `monitor` / `guard` / `memory` (when present and non-null) are rejected identically by loader, validator and hot reload. `pools.general.dirs.<agent>: ""` still warns and falls back to the default directory; `hubDir: null` remains valid.
+- **"等 X" checks the awaited seat**: `agentbus-stage-plan.ps1` and `agentbus-board.ps1` now look for a non-empty `msgId` on the role matching the awaited seat `X` (same effective `taskTag`, `dispatch != not_needed`, `agent` or `id` match) or an active `queued/running/dispatching` message to `X` with the same tag — no longer the waiting role's own `msgId`.
+- **Hall subdirectory errors branch by recipient**: `Get-HallSubdirRejectMessage` takes `-To`; only `To=dsh` mentions the DSH exception, while Claude/Codex/opencode pointing at a DSH hall subdirectory is told plainly it cannot be their `-Cwd`. An exact match on another seat's hall with a non-DSH recipient says the directory belongs to that seat's hall and cannot be dispatched to the current recipient, instead of suggesting the general pool.
+- **`preflight` with `-Pool` output**: deduplicates `$poolErr` (one message instead of two identical ones), stops printing a redundant "corrected first line" when `-Pool/-Target` writes it, and removes the unused `$hallSubInfo` variable.
+- **Dashboard `recalled` card style**: `card(it)` maps `recalled` to the grey `queued` card style instead of falling through to the purple `corrupt` style (dashboard version remains `v0.4.3`).
+- **Docs cleanup**: README blockquote line break, AGENTS wording ("无需另抄副本"), and the v2.10.3 acceptance-record file-count erratum noted in the v2.10.4 record without rewriting history.
+
 ## v2.10.3 — full audit P2 closure
 
 - **Config loader/validator unified and strict**: `pools.work.roots` must be a JSON array of non-empty strings; objects, numbers, booleans, nested arrays, empty items and an empty array are rejected identically by `Initialize-BusConfig`, daemon hot reload and `Test-BusConfig`. `pools` / `pools.work` / `pools.general` / `pools.general.dirs` must be JSON objects; non-objects are config errors instead of silently falling back to defaults. When `roots` is valid, `roots` wins and `dir` (including an empty string) is ignored with a warning; without `roots`, an explicit empty `dir` still errors.

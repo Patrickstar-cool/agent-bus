@@ -47,12 +47,12 @@
 | 字段 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `version` | int | `1` | 配置格式版本，目前只用 1 |
-| `agents` | string[] | 四者全开 | 允许出现在 `-From` / `-To` 里的身份：`dsh` / `claude` / `codex` / `opencode`；写进来的必须是你真有的 |
-| `pools.work.name` | string | `任务项目` | 任务项目池的名字，正文首行 `【池】<名字>｜目标目录 <路径>` 要一致 |
+| `agents` | string[] | 四者全开 | 允许出现在 `-From` / `-To` 里的身份：`dsh` / `claude` / `codex` / `opencode`；写进来的必须是你真有的。v2.10.4 起必须是字符串数组（字符串/对象/数字或数组项非字符串都报配置错误） |
+| `pools.work.name` | string | `任务项目` | 任务项目池的名字，正文首行 `【池】<名字>｜目标目录 <路径>` 要一致；显式存在时必须是非空字符串（`null`/非字符串/空串报错，v2.10.4） |
 | `pools.work.roots` | string[] | —（见下） | 首选：项目根白名单（可多个，必须是 JSON 字符串数组；对象、数字、布尔、嵌套数组、空项、空数组都报配置错误）。项目目录必须是某个根之下的**具体子文件夹**；**不能直接用项目根本身**，也不能是门厅/门厅子目录/包含任一门厅的祖先目录 |
-| `pools.work.dir` | string | `~\agent-bus\shared` | 旧版单根兼容字段（视为单根）；同时写 `roots` 与 `dir` 时以 `roots` 为准（`roots` 有效时 `dir` 即使是空串也被忽略并给 warning）；没有 `roots` 时显式 `dir: ""` 报配置错误。v2.10.3 起加载器、校验器与热重载共用同一判断逻辑 |
-| `pools.general.name` | string | `通用任务` | 各 Agent 通用任务池的名字 |
-| `pools.general.dirs.<agent>` | string | `~\agent-bus\<agent>` | 该 Agent 的通用任务门厅目录；`-Cwd` 必须是门厅目录**本身**（精确匹配，不接受门厅子目录）。`<agent>` 支持 `dsh` / `claude` / `codex` / `opencode` |
+| `pools.work.dir` | string | `~\agent-bus\shared` | 旧版单根兼容字段（视为单根）；同时写 `roots` 与 `dir` 时以 `roots` 为准（`roots` 有效时 `dir` 即使是空串也被忽略并给 warning）；没有有效 `roots` 时显式 `dir: ""` 报配置错误，且值必须是字符串（对象/数字/布尔/数组报错，v2.10.4）。v2.10.3 起加载器、校验器与热重载共用同一判断逻辑 |
+| `pools.general.name` | string | `通用任务` | 各 Agent 通用任务池的名字；显式存在时必须是非空字符串（`null`/非字符串/空串报错，v2.10.4） |
+| `pools.general.dirs.<agent>` | string | `~\agent-bus\<agent>` | 该 Agent 的通用任务门厅目录；`-Cwd` 必须是门厅目录**本身**（精确匹配，不接受门厅子目录）。`<agent>` 支持 `dsh` / `claude` / `codex` / `opencode`。v2.10.4 起值必须是字符串（对象/数字/布尔/数组报错）；`""` 仍给 warning 并回退默认目录；`dirs: null` 报配置错误（加载器与校验器一致） |
 | `hubDir` | string/null | `null` | 可选：人类控制台/档案目录。留空则 `doctor` 跳过看板相关检查 |
 | `timeouts.<agent>` | int | dsh 30 / 其他 90 | 单轮时限（分钟），1–240；`-TimeoutMinutes` 可临时覆盖 |
 | `session.warnTurns` | int | `2` | 同一任务同一会话跑满几批标 `health=warn`（交接阈值 40%–50% 的批次数兜底），最小 1 |
@@ -69,7 +69,7 @@
 | `opencode.model` | string | `opencode-go/deepseek-v4.1-flash` | opencode 席位使用的模型（必须显式传给 `opencode-cli --model`） |
 | `opencode.cli` | string | 留空自动查找 | `opencode-cli.exe` 路径；留空按桌面版安装目录 / CLI 缓存 / PATH 自动查找（可留空，不再报 warning） |
 
-> **配置预检（v2.9.0 起；v2.10.x 扩展）**：`agentmsg.ps1 doctor` 在 `config` 节点校验 `bus.config.json`：JSON 完整性、未知键（`unknownKeys`）、严格布尔值、阈值冲突、目录存在性、两池防撞、`agents` 合法值（四席位）、`opencode.model/cli`、`pools.work.roots` 必须是字符串数组且每项为非空字符串，`pools` / `pools.work` / `pools.general` / `pools.general.dirs` 必须是 JSON 对象（类型错误直接入 error）。严重错误入 `issues`（`ERROR`），拼错键/缺目录/阈值风险入 `warnings`（至少 `WARN`）。`Initialize-BusConfig` / 守护热重载与 `Test-BusConfig` 共用同一判断逻辑（v2.10.3）。
+> **配置预检（v2.9.0 起；v2.10.x 扩展）**：`agentmsg.ps1 doctor` 在 `config` 节点校验 `bus.config.json`：JSON 完整性、未知键（`unknownKeys`）、严格布尔值、阈值冲突、目录存在性、两池防撞、`agents` 合法值（四席位，必须是字符串数组且项为字符串）、`opencode.model/cli`、`pools.work.roots` 必须是字符串数组且每项为非空字符串，`pools` / `pools.work` / `pools.general` / `pools.general.dirs` 必须是 JSON 对象（类型错误直接入 error），显式 `pools.work.name` / `pools.general.name` 必须是非空字符串，无有效 `roots` 时 `pools.work.dir` 与 `pools.general.dirs.<agent>` 必须是字符串，`timeouts` / `opencode` / `session` / `queue` / `monitor` / `guard` / `memory` 显式且非 `null` 时必须是 JSON 对象（v2.10.4）。严重错误入 `issues`（`ERROR`），拼错键/缺目录/阈值风险入 `warnings`（至少 `WARN`）。`Initialize-BusConfig` / 守护热重载与 `Test-BusConfig` 共用同一判断逻辑（v2.10.3 起，v2.10.4 补齐剩余类型边界）。
 
 > `【池】`、`｜` 和 `目标目录` 是引擎逐字匹配的关键字，必须保留中文；只有池名和路径由你决定。
 
@@ -104,7 +104,11 @@
 | `agents 至少保留一个` | 数组是空的 | 至少留一个 |
 | `pools.work.roots 不能为空数组` | 显式写了 `"roots": []` | 写至少一个项目根目录（如 `["C:\\work"]`），或删掉 `roots` 使用旧 `dir` |
 | `pools.work.roots 必须是路径字符串数组` / `第 N 项必须是路径字符串` | `roots` 写成了对象、数字、布尔、嵌套数组，或数组里混入非字符串/空项 | 改成纯字符串数组，如 `["C:\\work"]` |
-| `pools 必须是 JSON 对象` / `pools.work 必须是 JSON 对象` / `pools.general 必须是 JSON 对象` | 把池配置写成了字符串等非对象类型 | 按示例恢复为 `pools.work` / `pools.general` 对象 |
+| `pools 必须是 JSON 对象` / `pools.work 必须是 JSON 对象` / `pools.general 必须是 JSON 对象` / `pools.general.dirs 必须是 JSON 对象` | 把池配置写成了字符串、`null` 等非对象类型 | 按示例恢复为 `pools.work` / `pools.general` / `pools.general.dirs` 对象 |
+| `pools.work.name 必须是非空字符串` / `pools.general.name 必须是非空字符串` | 显式把池名写成 `null`、数字或空串 | 删掉该键用默认名，或写成非空字符串 |
+| `agents 必须是非空数组` / `agents 必须是字符串数组` / `第 N 项必须是字符串` | `agents` 写成字符串（如 `"claude"`）、对象、数字或数组里混入非字符串 | 写成字符串数组，如 `["dsh","claude","codex","opencode"]` |
+| `pools.work.dir 必须是字符串路径` / `pools.general.dirs.<agent> 必须是字符串路径` | 路径字段写成对象/数字/布尔/数组（会被拒，不再强转成怪路径） | 改成字符串路径；门厅可写 `""` 回退默认目录 |
+| `timeouts 必须是 JSON 对象`（及 `opencode` / `session` / `queue` / `monitor` / `guard` / `memory`） | 这些配置节写成字符串等非对象类型 | 按示例改回 JSON 对象或删掉该键 |
 | `任务项目池的 -Cwd 必须是项目根之下的具体项目文件夹…` | 把项目根本身当项目目录 | 写根下面的具体项目文件夹 |
 | `该目录位于 … 门厅目录之内；门厅子目录不能作为 -Cwd` | 把门厅子目录当 cwd | 改用门厅目录本身或任务项目目录 |
 | `该目录包含 … 门厅目录…不能作为任务项目池 -Cwd` | 选了包含门厅的祖先目录 | 改选更具体的项目文件夹 |

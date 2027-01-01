@@ -52,7 +52,7 @@ $bus = "$env:USERPROFILE\.agent-bus\bin\agentmsg.ps1"
 & $bus result -Id msg-20261215-101500-abcd
 ```
 
-> `-Cwd` and `-Pool`: the general-task pool accepts each seat's hall directory itself (`pools.general.dirs` in `bus.config.json`; for DSH the rule is a registered DSH workspace, so a registered hall subdirectory is accepted by the general pool while the task-project pool still rejects it). For real work use the task-project pool (a concrete project folder under `pools.work.roots`; the root itself, halls, hall subdirectories and ancestors containing a hall are rejected). Config `pools.work.roots` must be an array of strings and pool entries must be objects. See [docs/en/CONFIG.md](docs/en/CONFIG.md).
+> `-Cwd` and `-Pool`: the general-task pool accepts each seat's hall directory itself (`pools.general.dirs` in `bus.config.json`; for DSH the rule is a registered DSH workspace, so a registered hall subdirectory is accepted by the general pool while the task-project pool still rejects it). For real work use the task-project pool (a concrete project folder under `pools.work.roots`; the root itself, halls, hall subdirectories and ancestors containing a hall are rejected). Config types are strict across loader, validator and hot reload: `pools.work.roots` must be an array of strings, `agents` an array of strings, explicit pool names non-empty strings, path fields strings, pool entries objects, and `timeouts` / `opencode` / `session` / `queue` / `monitor` / `guard` / `memory` JSON objects or `null`. See [docs/en/CONFIG.md](docs/en/CONFIG.md).
 
 ## Commands you will actually use
 
