@@ -10,23 +10,24 @@
 ```json
 {
   "version": 1,
-  "agents": ["claude", "codex"],
+  "agents": ["dsh", "claude", "codex", "opencode"],
   "pools": {
     "work": {
-      "name": "工作任务",
-      "dir": "C:\\work\\shared"
+      "name": "任务项目",
+      "roots": ["C:\\work"]
     },
     "general": {
       "name": "通用任务",
       "dirs": {
         "dsh": "C:\\work\\dsh",
         "claude": "C:\\work\\claude",
-        "codex": "C:\\work\\codex"
+        "codex": "C:\\work\\codex",
+        "opencode": "C:\\work\\opencode"
       }
     }
   },
   "hubDir": null,
-  "timeouts": { "dsh": 30, "claude": 90, "codex": 90 },
+  "timeouts": { "dsh": 30, "claude": 90, "codex": 90, "opencode": 90 },
   "session": { "warnTurns": 2, "autoNewTurns": 2 },
   "queue": { "pauseOnFailure": true, "pauseOnWriteViolation": true },
   "monitor": { "stallThresholdSeconds": 90 },
@@ -36,7 +37,8 @@
     "pingPongMaxCount": 6,
     "defaultBaseDriftPolicy": "warn"
   },
-  "memory": { "maxHardBytes": 1024 }
+  "memory": { "maxHardBytes": 1024 },
+  "opencode": { "model": "opencode-go/deepseek-v4.1-flash", "cli": "" }
 }
 ```
 
@@ -45,11 +47,12 @@
 | 字段 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `version` | int | `1` | 配置格式版本，目前只用 1 |
-| `agents` | string[] | 三者全开 | 允许出现在 `-From` / `-To` 里的身份；写进来的必须是你真有的 |
-| `pools.work.name` | string | `工作任务` | 共享池的名字，正文首行 `【池】<名字>｜目标目录 <路径>` 要一致 |
-| `pools.work.dir` | string | `~\agent-bus\shared` | 共享池的目录：多个 Agent 协作同一批文件时用它 |
-| `pools.general.name` | string | `通用任务` | 各 Agent 自己干活的池名 |
-| `pools.general.dirs.<agent>` | string | `~\agent-bus\<agent>` | 该 Agent 的通用池目录，`-Cwd` 必须落在这里 |
+| `agents` | string[] | 四者全开 | 允许出现在 `-From` / `-To` 里的身份：`dsh` / `claude` / `codex` / `opencode`；写进来的必须是你真有的 |
+| `pools.work.name` | string | `任务项目` | 任务项目池的名字，正文首行 `【池】<名字>｜目标目录 <路径>` 要一致 |
+| `pools.work.roots` | string[] | —（见下） | 首选：项目根白名单（可多个）。项目目录必须是某个根之下的**具体子文件夹**；**不能直接用项目根本身**，也不能是门厅/门厅子目录/包含任一门厅的祖先目录 |
+| `pools.work.dir` | string | `~\agent-bus\shared` | 旧版单根兼容字段（视为单根）；同时写 `roots` 与 `dir` 时以 `roots` 为准；显式 `roots: []` 属于配置错误（v2.10.2 起加载器与校验器同口径直接报错） |
+| `pools.general.name` | string | `通用任务` | 各 Agent 通用任务池的名字 |
+| `pools.general.dirs.<agent>` | string | `~\agent-bus\<agent>` | 该 Agent 的通用任务门厅目录；`-Cwd` 必须是门厅目录**本身**（精确匹配，不接受门厅子目录）。`<agent>` 支持 `dsh` / `claude` / `codex` / `opencode` |
 | `hubDir` | string/null | `null` | 可选：人类控制台/档案目录。留空则 `doctor` 跳过看板相关检查 |
 | `timeouts.<agent>` | int | dsh 30 / 其他 90 | 单轮时限（分钟），1–240；`-TimeoutMinutes` 可临时覆盖 |
 | `session.warnTurns` | int | `2` | 同一任务同一会话跑满几批标 `health=warn`（交接阈值 40%–50% 的批次数兜底），最小 1 |
@@ -63,17 +66,21 @@
 | `guard.defaultBaseDriftPolicy` | string | `warn` | `-BaseFiles` 共享文件开工前漂移的默认策略：`warn`（信封醒目告警照常执行）或 `block`（立即中止防覆盖） |
 | `memory.maxHardBytes` | int | `1024` | `-MemoryFile` 硬口径小抄的 UTF-8 字节上限（允许 `128..16384`，建议保持 `1024` 以内） |
 | `pricing.<model>` | object | 留空 | 可选本地单价表（每百万 token 美元价：`inputPer1M` / `cacheReadPer1M` / `cacheWritePer1M` / `outputPer1M`）；配置后额外算出 `estimatedCostUsd`，不覆盖原生 `costUsd` |
+| `opencode.model` | string | `opencode-go/deepseek-v4.1-flash` | opencode 席位使用的模型（必须显式传给 `opencode-cli --model`） |
+| `opencode.cli` | string | 留空自动查找 | `opencode-cli.exe` 路径；留空按桌面版安装目录 / CLI 缓存 / PATH 自动查找（可留空，不再报 warning） |
 
-> **配置预检（v2.9.0 起）**：`agentmsg.ps1 doctor` 内置 `bus.config.json` 合法性预检（输出在 `config` 节点），自动检查 JSON 完整性、未知键拼写错误（`unknownKeys`）、严格布尔值、阈值冲突、目录存在性与两池防撞目录。严重错误入 `issues`（`ERROR`），拼错键/缺目录/阈值风险入 `warnings`（至少 `WARN`）。
+> **配置预检（v2.9.0 起；v2.10.x 扩展）**：`agentmsg.ps1 doctor` 在 `config` 节点校验 `bus.config.json`：JSON 完整性、未知键（`unknownKeys`）、严格布尔值、阈值冲突、目录存在性、两池防撞、`agents` 合法值（四席位）、`opencode.model/cli`、`pools.work.roots` 非空数组与类型。严重错误入 `issues`（`ERROR`），拼错键/缺目录/阈值风险入 `warnings`（至少 `WARN`）。
+
+> `【池】`、`｜` 和 `目标目录` 是引擎逐字匹配的关键字，必须保留中文；只有池名和路径由你决定。
 
 ## 3. 两个池是什么
 
 总线不让你把任务随便扔到任意目录，必须声明"这活属于哪个池"：
 
-- **共享池（work）**：一个目录，多个 Agent 一起改同一批文件。适合"Claude 写、Codex 审"。
-- **通用池（general）**：每个 Agent 一个目录，各干各的。适合互不干扰的任务。
+- **任务项目池（work）**：以任务项目文件夹为中心（v2.10.0 起）。`pools.work.roots` 是一个或多个项目根目录，任选根下的一个**具体项目文件夹**作为 `-Cwd`；所有被选中的 Agent 都可以在同一个项目目录里协作。项目根本身不能直接用，门厅目录/门厅子目录/包含门厅的祖先目录也不能冒充项目目录。
+- **通用任务池（general）**：每个 Agent 一个门厅目录，各干各的杂活。`-Cwd` 必须是自己的门厅目录**本身**（精确匹配；门厅子目录会被明确拒绝，不会误导你换池）。DSH 的目标目录须为已登记工作区（两池皆同）。
 
-落在哪个体检时会被校验：把通用池的目录写成共享池的名字，会被 `串池拦截` 直接拒单。这是为了防"文件写到一半发现改的不是同一份"。
+落在哪个池会被校验：把门厅目录写成任务项目池的名字、把项目目录写成通用池的名字，都会被 `串池拦截` 或边界校验直接拒单。这是为了防"文件写到一半发现改的不是同一份"或"项目目录覆盖了通用门厅"。
 
 ## 4. 读取顺序
 
@@ -84,16 +91,21 @@
 
 ## 5. 改完怎么生效
 
-- **改配置**：立即生效，不用重启（每次调用都会重新读）。
-- **守护进程**：如果改了池目录，不需要重启；改的是 `agents` 名单也不需要。只有换了引擎代码才需要重跑 `install.ps1`。
+- **命令行**：每次调用都会重新读配置，立即生效。
+- **守护进程**：v2.10.1 起守护每轮检测 `bus.config.json` 变更并自动热重载（含 `agents`、两池名与目录、`timeouts / session / queue / guard / memory / pricing` 等派生配置）；配置校验失败会记一条日志并保留旧配置，不刷屏。删掉某个键会回到内置默认。
+- **引擎代码**：只有换了 `.ps1` / `.py` 代码才需要重启守护或重跑 `install.ps1`。
 
 ## 6. 常见配置错误
 
 | 报错 | 原因 | 改法 |
 |---|---|---|
 | `配置文件解析失败` | JSON 少了逗号/多了注释 | 用编辑器校验；JSON 不支持注释 |
-| `未知 Agent 'xxx'` | `agents` 里写了 dsh/claude/codex 之外的值 | 删掉；v0.1 只支持这三个 |
+| `未知 Agent 'xxx'` | `agents` 里写了 `dsh`/`claude`/`codex`/`opencode` 之外的值 | 删掉；目前只支持这四个 |
 | `agents 至少保留一个` | 数组是空的 | 至少留一个 |
+| `pools.work.roots 不能为空数组` | 显式写了 `"roots": []` | 写至少一个项目根目录（如 `["C:\\work"]`），或删掉 `roots` 使用旧 `dir` |
+| `任务项目池的 -Cwd 必须是项目根之下的具体项目文件夹…` | 把项目根本身当项目目录 | 写根下面的具体项目文件夹 |
+| `该目录位于 … 门厅目录之内；门厅子目录不能作为 -Cwd` | 把门厅子目录当 cwd | 改用门厅目录本身或任务项目目录 |
+| `该目录包含 … 门厅目录…不能作为任务项目池 -Cwd` | 选了包含门厅的祖先目录 | 改选更具体的项目文件夹 |
 | `池名非法 '...'` | 正文首行池名和配置里的 `name` 不一致 | 统一名字，或用 `-Pool` 让总线自动写 |
 | `串池拦截：...` | `-Cwd` 落在另一个池 | 改成对应池目录，或换 `-Pool` |
 | 中文变乱码 | 保存成了 GBK / ANSI | 存成 UTF-8 |

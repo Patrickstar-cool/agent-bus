@@ -39,6 +39,30 @@ try {
   $script:wasPaused     = $false
   $script:lastSweep     = (Get-Date).AddMinutes(-5)
 
+  # v2.10.1（P1-3）：bus.config.json 热重载——主循环跟踪文件 LastWriteTimeUtc + 长度，变化时重载配置（失败保留旧配置）
+  $script:cfgWatchPath = Join-Bus 'bus.config.json'
+  function Get-BusConfigStamp {
+    try {
+      if (Test-Path -LiteralPath $script:cfgWatchPath -PathType Leaf) {
+        $fi = Get-Item -LiteralPath $script:cfgWatchPath
+        return ([string]$fi.LastWriteTimeUtc.Ticks + ':' + [string]$fi.Length)
+      }
+      return 'missing'
+    } catch { return 'error' }
+  }
+  $script:cfgStamp = Get-BusConfigStamp
+  function Update-BusConfigHotReload {
+    $nowStamp = Get-BusConfigStamp
+    if ($nowStamp -eq $script:cfgStamp) { return }
+    $script:cfgStamp = $nowStamp
+    try {
+      Invoke-BusConfigReload
+      Write-DaemonLog ("CONFIG reloaded: agents={0} workPool={1} roots={2} generalPool={3} timeouts.dsh={4}" -f ($script:Agents -join '/'), $script:WorkPoolName, (@($script:WorkPoolRoots) -join ' / '), $script:GeneralPoolName, [int]$script:DefaultTimeoutMinutes['dsh'])
+    } catch {
+      Write-DaemonLog ('CONFIG reload failed, kept previous config: ' + $_.Exception.Message)
+    }
+  }
+
   function Write-Heartbeat {
     $pausedSessCnt = 0
     try { $pausedSessCnt = (Read-SessionQueuePauses -AllowCorrupt).pauses.Count } catch { $pausedSessCnt = 0 }
@@ -612,6 +636,9 @@ try {
   # ---------- 主循环 ----------
   # v2.3.5（F-02）：扫描 / 僵死回收 / 心跳各自独立 try，任一环出错都不许拖垮其余两环
   while ($true) {
+    # v2.10.1（P1-3）：每轮检查 bus.config.json 是否变更并热重载（改配置立即生效，不用重启守护）
+    try { Update-BusConfigHotReload } catch { Write-DaemonLog ('CONFIG watch error: ' + $_.Exception.Message) }
+
     try {
       $isPaused = Test-Pause
       if ($isPaused) {

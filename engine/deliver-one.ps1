@@ -3,7 +3,7 @@
 #   1. 仅在明确的“启动前会话不可恢复错误”时才退回新会话重试，超时/执行中途报错绝不盲重跑
 #   2. 重试时使用派生投递 ID（<msgId>-r1），彻底消除与 DSH duplicate 检查的死锁，保留第一次失败证据
 #   3. 严格透传全链路追踪元数据与环境变量（AGENT_BUS_AGENT / AGENT_BUS_MSG_ID / AGENT_BUS_ROOT）
-#   4. 聚合三端审计信息（nativeLogPath / model / usage / costUsd / touchedFiles / turnCount 告警）
+#   4. 聚合各席位审计信息（nativeLogPath / model / usage / costUsd / touchedFiles / turnCount 告警）
 #   5. 绝不将 DSH noReply+agentError 或 interrupted 误报为干净成功
 
 param(
@@ -690,13 +690,69 @@ try {
     }
   }
 
+  # ---------------- opencode（v2.10.0 第 4 席位） ----------------
+  function Invoke-OpencodeTransport {
+    param([string]$DeliveryId, [string]$SessionId)
+    $root = Join-Bus 'opencode'
+    $inbox = Join-Path $root 'inbox'
+    $outbox = Join-Path $root 'outbox'
+    New-Item -ItemType Directory -Force -Path $inbox, $outbox | Out-Null
+
+    $runner = Join-Path $PSScriptRoot 'run-opencode.ps1'
+    if (-not (Test-Path -LiteralPath $runner)) {
+      return [ordered]@{ status = 'error'; failedPhase = 'runner_missing'; sessionId = $null; reply = $null; error = "找不到 opencode 总线执行器：$runner"; nativeLogPath = $null; audit = $null }
+    }
+
+    $task = [ordered]@{
+      id             = $DeliveryId
+      cwd            = $normCwd
+      prompt         = $prompt
+      mode           = $(if ($SessionId) { 'resume' } else { 'new' })
+      sessionId      = $(if ($SessionId) { $SessionId } else { '' })
+      source         = [string]$req.from
+      timeoutMinutes = $timeoutMinutes
+      readOnly       = [bool]$req.readOnly
+      writeScope     = [string]$req.writeScope
+      busMeta        = $busMeta
+    }
+    Write-JsonAtomic (Join-Path $inbox ($DeliveryId + '.json')) $task
+    Start-HiddenWorker $runner @('-Id', $DeliveryId) | Out-Null
+    Write-MsgLog ("opencode runner spawned deliveryId=" + $DeliveryId)
+
+    $w = Wait-Outbox -Path (Join-Path $outbox ($DeliveryId + '.json')) -TimeoutSeconds ($timeoutSeconds + 300) -RequireFileSeconds 180
+    if ($w.kind -ne 'done') {
+      $fpOc = if ($w.kind -eq 'no_pickup') { 'no_pickup' } else { 'timeout' }
+      $errOc = if ($w.kind -eq 'no_pickup') {
+        'opencode 执行器 180 秒内未写回接单状态（启动失败）。请检查 .agent-bus\opencode\logs\' + $DeliveryId + '.log。'
+      } else {
+        ('opencode 已启动但在 ' + $timeoutMinutes + ' 分钟时限内未回执（执行器可能已崩）。请检查 .agent-bus\opencode\logs\' + $DeliveryId + '.log。')
+      }
+      return [ordered]@{
+        status = 'error'; failedPhase = $fpOc; sessionId = $null; reply = $null
+        error  = $errOc
+        nativeLogPath = $null; audit = $null
+      }
+    }
+    $r = $w.record
+    return [ordered]@{
+      status        = [string]$r.status
+      failedPhase   = [string](Get-PropOrNull $r 'failedPhase')
+      sessionId     = [string](Get-PropOrNull $r 'sessionId')
+      reply         = [string](Get-PropOrNull $r 'reply')
+      error         = [string](Get-PropOrNull $r 'error')
+      nativeLogPath = Get-PropOrNull $r 'nativeLogPath'
+      audit         = Get-PropOrNull $r 'audit'
+    }
+  }
+
   function Invoke-TransportOnce {
     param([string]$DeliveryId, [string]$SessionId)
     switch ([string]$req.to) {
-      'dsh'    { return (Invoke-DshTransport    -DeliveryId $DeliveryId -SessionId $SessionId) }
-      'claude' { return (Invoke-ClaudeTransport -DeliveryId $DeliveryId -SessionId $SessionId) }
-      'codex'  { return (Invoke-CodexTransport  -DeliveryId $DeliveryId -SessionId $SessionId) }
-      default  { return [ordered]@{ status = 'error'; failedPhase = 'unknown_target'; sessionId = $null; reply = $null; error = ('未知目标 ' + $req.to); nativeLogPath = $null; audit = $null } }
+      'dsh'      { return (Invoke-DshTransport      -DeliveryId $DeliveryId -SessionId $SessionId) }
+      'claude'   { return (Invoke-ClaudeTransport   -DeliveryId $DeliveryId -SessionId $SessionId) }
+      'codex'    { return (Invoke-CodexTransport    -DeliveryId $DeliveryId -SessionId $SessionId) }
+      'opencode' { return (Invoke-OpencodeTransport -DeliveryId $DeliveryId -SessionId $SessionId) }
+      default    { return [ordered]@{ status = 'error'; failedPhase = 'unknown_target'; sessionId = $null; reply = $null; error = ('未知目标 ' + $req.to); nativeLogPath = $null; audit = $null } }
     }
   }
 
@@ -721,6 +777,11 @@ try {
     }
     if ($Target -eq 'claude') {
       return ($fp -eq 'resume' -or ($err -match 'No conversation found|session.*not found|could not find session|invalid session'))
+    }
+    if ($Target -eq 'opencode') {
+      # v2.10.1：opencode 执行器只在“尚未开工且明确会话不存在”时才写 failedPhase=resume；
+      # 这里只认该标记，不再凭错误文本放行（防中途报错误触发写任务双跑）
+      return ($fp -eq 'resume')
     }
     return $false
   }

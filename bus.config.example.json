@@ -1,17 +1,18 @@
 {
   "version": 1,
-  "agents": ["claude", "codex"],
+  "agents": ["dsh", "claude", "codex", "opencode"],
   "pools": {
     "work": {
-      "name": "工作任务",
-      "dir": ""
+      "name": "任务项目",
+      "roots": ["C:\\work"]
     },
     "general": {
       "name": "通用任务",
       "dirs": {
-        "dsh": "",
-        "claude": "",
-        "codex": ""
+        "dsh": "C:\\work\\dsh",
+        "claude": "C:\\work\\claude",
+        "codex": "C:\\work\\codex",
+        "opencode": "C:\\work\\opencode"
       }
     }
   },
@@ -19,7 +20,8 @@
   "timeouts": {
     "dsh": 30,
     "claude": 90,
-    "codex": 90
+    "codex": 90,
+    "opencode": 90
   },
   "session": {
     "warnTurns": 2,
@@ -40,5 +42,9 @@
   },
   "memory": {
     "maxHardBytes": 1024
+  },
+  "opencode": {
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "cli": ""
   }
 }

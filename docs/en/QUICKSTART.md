@@ -1,6 +1,6 @@
 # Quickstart (5 minutes)
 
-> This document assumes you already use at least one of Claude Code, Codex, or DSH, and that it works properly.
+> This document assumes you already use at least one of Claude Code, Codex, DSH or opencode, and that it works properly.
 > You can install the bus without any agent installed; there will be nothing to dispatch yet.
 
 ## 1. What you need
@@ -9,7 +9,7 @@
 |---|---|
 | System | Windows 10 / 11 |
 | PowerShell | 5.1 (shipped with Windows) or 7.x |
-| Agent | Claude Code CLI / Codex CLI (+ Python 3) / DSH desktop, at least one |
+| Agent | Claude Code CLI / Codex CLI (+ Python 3) / DSH desktop / opencode (desktop app with `opencode-cli`, or a CLI on PATH), at least one |
 | Network | Not needed to install; needed when the agent calls the model itself |
 
 ## 2. Install
@@ -25,9 +25,9 @@ Without git, click **Code → Download ZIP** on the GitHub page, unzip it, enter
 The installer asks two questions (press Enter to take the defaults):
 
 1. **Which agents to enable** — it has already probed for them; press Enter;
-2. **Shared task directory** — defaults to `%USERPROFILE%\agent-bus\shared`.
+2. **Project root directory** — defaults to `%USERPROFILE%\agent-bus\projects`. Create concrete project folders under it and use those as `-Cwd` (the root itself cannot be used directly).
 
-What it does: write the config → copy the engine to `%USERPROFILE%\.agent-bus\bin` → create the task directories → register the scheduled task `AGENT-BUS-Daemon` (autostart on logon + watchdog every 5 minutes) → run `doctor`.
+What it does: write the config → copy the engine to `%USERPROFILE%\.agent-bus\bin` → create the project root and per-seat general-task halls → register the scheduled task `AGENT-BUS-Daemon` (autostart on logon + watchdog every 5 minutes) → run `doctor`.
 
 Non-interactive: `.\install.ps1 -Yes`; to see what it would do: `.\install.ps1 -DryRun`.
 
@@ -64,7 +64,7 @@ $bus = "$env:USERPROFILE\.agent-bus\bin\agentmsg.ps1"
       -Pool 通用任务 -BodyFile .\task.md -NoWait
 ```
 
-The valid values for `-From` / `-To` come from `agents` in `bus.config.json`.
+The valid values for `-From` / `-To` come from `agents` in `bus.config.json` (`dsh` / `claude` / `codex` / `opencode`). The example above uses the **general-task pool** (per-seat halls); for real projects create a folder under the project root and pass `-Pool 任务项目`.
 
 ## 5. Collect the result
 

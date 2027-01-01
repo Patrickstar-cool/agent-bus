@@ -54,6 +54,25 @@ function Find-VsCodeExt([string]$Prefix) {
   return $null
 }
 
+function Find-OpencodeCli {
+  foreach ($n in @('opencode-cli', 'opencode-cli.exe', 'opencode')) {
+    $cmd = Get-Command $n -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) { return $cmd.Source }
+  }
+  $cands = @()
+  if ($env:LOCALAPPDATA) { $cands += (Join-Path $env:LOCALAPPDATA 'Programs\ai.opencode.desktop\opencode-cli.exe') }
+  if ($env:APPDATA) {
+    $stage = Join-Path $env:APPDATA 'rune-opencode.stable\cli'
+    if (Test-Path -LiteralPath $stage) {
+      foreach ($d in @(Get-ChildItem -LiteralPath $stage -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+        $cands += (Join-Path $d.FullName 'opencode-cli.exe')
+      }
+    }
+  }
+  foreach ($c in $cands) { if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return $c } }
+  return $null
+}
+
 # 升级时旧守护进程不会自动加载新代码（计划任务只保证"活着"），所以先按 pid 停掉它。
 function Stop-BusDaemonIfAny([string]$Root) {
   $stateFile = Join-Path $Root 'state\daemon.json'
@@ -109,17 +128,21 @@ Write-Step '1/6 探测本机有哪些 Agent'
 $hasClaude = (Test-Cmd 'claude') -or [bool](Find-VsCodeExt 'anthropic.claude-code')
 $hasCodex  = (Test-Cmd 'codex')  -or [bool](Find-VsCodeExt 'openai.chatgpt')
 $hasDsh    = Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.dsh')
+$opencodeCliFound = Find-OpencodeCli
+$hasOpencode = [bool]$opencodeCliFound
 $hasPython = (Test-Cmd 'python') -or (Test-Cmd 'python3') -or (Test-Cmd 'py')
 
 if ($hasClaude) { Write-Ok 'Claude Code：找到' } else { Write-Warn2 'Claude Code：未找到（装好后需重跑本安装器再启用）' }
 if ($hasCodex)  { Write-Ok 'Codex：找到' } else { Write-Warn2 'Codex：未找到（装好后需重跑本安装器再启用）' }
 if ($hasDsh)    { Write-Ok 'DSH：找到用户目录 ~\.dsh' } else { Write-Warn2 'DSH：未找到（可选组件）' }
+if ($hasOpencode) { Write-Ok ('opencode：找到 ' + $opencodeCliFound) } else { Write-Warn2 'opencode：未找到（可选组件；装好桌面版/CLI 后重跑本安装器再启用）' }
 if ($hasPython) { Write-Ok 'Python：找到（Codex 执行器需要）' } else { Write-Warn2 'Python：未找到（Codex 执行器需要 Python 3）' }
 
 $detected = @()
-if ($hasDsh)    { $detected += 'dsh' }
-if ($hasClaude) { $detected += 'claude' }
-if ($hasCodex)  { $detected += 'codex' }
+if ($hasDsh)      { $detected += 'dsh' }
+if ($hasClaude)   { $detected += 'claude' }
+if ($hasCodex)    { $detected += 'codex' }
+if ($hasOpencode) { $detected += 'opencode' }
 
 $dshPlugin = Join-Path $env:USERPROFILE '.dsh\plugins\dsh-external-dispatch'
 $dshPluginMissing = $hasDsh -and (-not (Test-Path -LiteralPath $dshPlugin))
@@ -144,7 +167,7 @@ if ($Agents) { $selAgents = @($Agents) }
 
 $nonInteractive = ($Upgrade -or $Yes -or $DryRun)
 if (-not $nonInteractive) {
-  $ans = Read-Host ('   启用的 Agent（逗号分隔，可选 dsh/claude/codex；直接回车 = ' + (($selAgents -join ',')) + '）')
+  $ans = Read-Host ('   启用的 Agent（逗号分隔，可选 dsh/claude/codex/opencode；直接回车 = ' + (($selAgents -join ',')) + '）')
   if (-not [string]::IsNullOrWhiteSpace($ans)) {
     $selAgents = @($ans -split '[,，\s]+' | Where-Object { $_ })
   }
@@ -156,50 +179,65 @@ if ($selAgents.Count -eq 0) {
   $selAgents = @('claude', 'codex')
   Write-Warn2 '没有检测到任何 Agent，先按 claude + codex 写配置；装好 Agent 后重跑本安装器即可。'
 }
-if ($selAgents.Count -eq 0) { throw '至少选择一个 Agent（dsh / claude / codex）。' }
+if ($selAgents.Count -eq 0) { throw '至少选择一个 Agent（dsh / claude / codex / opencode）。' }
 foreach ($a in $selAgents) {
-  if (@('dsh', 'claude', 'codex') -notcontains $a) { throw ("未知 Agent '{0}'：只允许 dsh / claude / codex" -f $a) }
+  if (@('dsh', 'claude', 'codex', 'opencode') -notcontains $a) { throw ("未知 Agent '{0}'：只允许 dsh / claude / codex / opencode" -f $a) }
 }
 
-$workPoolName    = '工作任务'
+$workPoolName    = '任务项目'
 $generalPoolName = '通用任务'
-$workDirFinal    = if ($WorkDir) { $WorkDir } else { Join-Path $defaultGeneralRoot 'shared' }
+$workRootFinal   = if ($WorkDir) { $WorkDir } else { Join-Path $defaultGeneralRoot 'projects' }
 $generalDirsFinal = [ordered]@{}
-foreach ($a in @('dsh', 'claude', 'codex')) {
+foreach ($a in @('dsh', 'claude', 'codex', 'opencode')) {
   if ($existing -and $existing.pools -and $existing.pools.general -and $existing.pools.general.dirs) {
     $p = $existing.pools.general.dirs.PSObject.Properties[$a]
     if ($p) { $generalDirsFinal[$a] = [string]$p.Value; continue }
   }
   $generalDirsFinal[$a] = Join-Path $defaultGeneralRoot $a
 }
-if ($existing -and $existing.pools -and $existing.pools.work -and $existing.pools.work.dir -and -not $WorkDir) {
-  $workDirFinal = [string]$existing.pools.work.dir
+if ($existing -and -not $WorkDir -and $existing.pools -and $existing.pools.work) {
+  $ew = $existing.pools.work
+  if ($ew.PSObject.Properties['roots'] -and @($ew.roots).Count -gt 0) {
+    $workRootFinal = [string]@($ew.roots)[0]
+  } elseif ($ew.PSObject.Properties['dir'] -and $ew.dir) {
+    $workRootFinal = [string]$ew.dir
+  }
+}
+if ($existing -and -not $WorkDir -and $existing.pools -and $existing.pools.work -and $existing.pools.work.name) {
+  $workPoolName = [string]$existing.pools.work.name
 }
 if ($existing -and -not $WorkDir -and $existing.pools -and $existing.pools.general -and $existing.pools.general.name) {
   $generalPoolName = [string]$existing.pools.general.name
 }
+$opencodeModelFinal = 'opencode-go/deepseek-v4.1-flash'
+$opencodeCliFinal = ''
+if ($existing -and $existing.PSObject.Properties['opencode'] -and $existing.opencode) {
+  if ($existing.opencode.PSObject.Properties['model'] -and $existing.opencode.model) { $opencodeModelFinal = [string]$existing.opencode.model }
+  if ($existing.opencode.PSObject.Properties['cli'] -and $null -ne $existing.opencode.cli) { $opencodeCliFinal = [string]$existing.opencode.cli }
+}
 
 if (-not $nonInteractive) {
-  $ans = Read-Host ('   共享任务目录（直接回车 = ' + $workDirFinal + '）')
-  if (-not [string]::IsNullOrWhiteSpace($ans)) { $workDirFinal = $ans }
+  $ans = Read-Host ('   项目根目录（项目文件夹放其下，不能直接用根目录本身；直接回车 = ' + $workRootFinal + '）')
+  if (-not [string]::IsNullOrWhiteSpace($ans)) { $workRootFinal = $ans }
 }
 
 $cfg = [ordered]@{
   version = 1
   agents  = @($selAgents)
   pools   = [ordered]@{
-    work    = [ordered]@{ name = $workPoolName; dir = $workDirFinal }
+    work    = [ordered]@{ name = $workPoolName; roots = @($workRootFinal) }
     general = [ordered]@{ name = $generalPoolName; dirs = $generalDirsFinal }
   }
   hubDir   = $null
-  timeouts = [ordered]@{ dsh = 30; claude = 90; codex = 90 }
+  timeouts = [ordered]@{ dsh = 30; claude = 90; codex = 90; opencode = 90 }
+  opencode = [ordered]@{ model = $opencodeModelFinal; cli = $opencodeCliFinal }
 }
 
 Write-Host ''
-Write-Info ('Agent      ：' + ($selAgents -join ' / '))
-Write-Info ('共享任务池 ：' + $workDirFinal)
+Write-Info ('Agent        ：' + ($selAgents -join ' / '))
+Write-Info ('项目池根目录 ：' + $workRootFinal)
 foreach ($a in $selAgents) { Write-Info ('通用池/' + $a + ' ：' + $generalDirsFinal[$a]) }
-Write-Info ('运行态目录 ：' + $BusRoot)
+Write-Info ('运行态目录   ：' + $BusRoot)
 
 # ---------------- 4. 预览 ----------------
 Write-Step '3/6 将要执行的操作'
@@ -247,7 +285,7 @@ if (-not (Test-Path -LiteralPath $binDir)) { New-Item -ItemType Directory -Force
 Copy-Item -Path (Join-Path $engineSrc '*') -Destination $binDir -Force -Recurse
 Write-Ok ('引擎已复制到：' + $binDir)
 
-foreach ($d in @($workDirFinal) + @($generalDirsFinal.Values)) {
+foreach ($d in @($workRootFinal) + @($generalDirsFinal.Values)) {
   if (-not [string]::IsNullOrWhiteSpace($d) -and -not (Test-Path -LiteralPath $d)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
     Write-Ok ('已创建任务目录：' + $d)

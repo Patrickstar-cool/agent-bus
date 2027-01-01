@@ -1,4 +1,4 @@
-﻿# agentmsg.ps1 — AGENT-BUS v2 唯一对外入口（DSH / Claude Code / Codex 通用）
+﻿# agentmsg.ps1 — AGENT-BUS v2 唯一对外入口（DSH / Claude Code / Codex / opencode 等席位通用）
 #
 # 常用命令：
 #   send   -From <agent> -To <agent> -Cwd "<目录>" (-Body "文本" | -BodyFile <UTF8文件>)
@@ -226,7 +226,7 @@ function Format-OutboxBrief {
 function Show-Help {
   @'
 AGENT-BUS v2 用法
-  send    -From <dsh|claude|codex> -To <...> -Cwd "<目标目录>" (-Body "文本" | -BodyFile <UTF8文件>)
+  send    -From <dsh|claude|codex|opencode> -To <...> -Cwd "<目标目录>" (-Body "文本" | -BodyFile <UTF8文件>)
           [-Action task|rework|objection|followup|amend] [-Parent <msgId>] [-TaskTag "<标签>"]
           [-WriteScope "<允许写目录>"] [-ReadOnly] [-TimeoutMinutes 90] [-CheckpointMinutes <分钟|0>] [-WaitSeconds 90] [-NoWait] [-NewSession] [-NewRoot]
           [-DryRun]  只预演不派单：报给谁、多少字、复用哪个会话、预计几轮、任务书缺哪几项
@@ -237,11 +237,11 @@ AGENT-BUS v2 用法
           [-ForFile "<产物路径>" [-NoInheritMemory]]  按产物文件自动反查原产出会话并发定向 amend（自动回填 Parent/To/Cwd/TaskTag/WriteScope，自带 BaseFiles 乐观锁，并自动继承原任务硬口径记忆）
           [-MemoryFile "<硬口径.md>"]  显式挂载项目硬口径小抄（UTF-8 <=1024 字节，超限拒单提示拆分至按需查阅的长期笔记）
           TaskTag = 任务身份：同一任务跨天复用时写同一个标签；不写则用消息链 root 区分任务
-          TimeoutMinutes = 本轮执行时限（分钟，1..240）；不写按收件方默认 codex/claude 90、dsh 30。
+          TimeoutMinutes = 本轮执行时限（分钟，1..240）；不写按收件方默认 codex/claude/opencode 90、dsh 30。
                            到时限前留出收尾窗口（10%，最少 60 秒），总线会要求执行方立即交卷；超时记 partial 并回传 touchedFiles
           CheckpointMinutes = 阶段交卷点（开工后第 N 分钟先落一版已确认成果，再继续；0=关闭；不写=自动：时限>=10 分钟时取时限 1/4，夹 5..30 分钟）
-                             Codex 会收到中途 turn/steer 提醒；Claude/DSH 预先写进信封，阶段进度靠 progress -Status stage；总线自动汇总写域内新落盘产物
-  lead    -TaskTag "<标签>" -Agent <dsh|claude|codex> -LeadReason "<谁/何时/为什么换主导>" [-DecisionRef "<决策记录>"] [-By <agent>]
+                             Codex 会收到中途 turn/steer 提醒；Claude/DSH/opencode 预先写进信封，阶段进度靠 progress -Status stage；总线自动汇总写域内新落盘产物
+  lead    -TaskTag "<标签>" -Agent <dsh|claude|codex|opencode> -LeadReason "<谁/何时/为什么换主导>" [-DecisionRef "<决策记录>"] [-By <agent>]
           登记/更换任务主导；send 时非主导发 task 会在返回里带 leadMismatchWarning（只警告不拦）
   sessions [-For <agent>] [-TaskTag "<标签>"] [-IncludeLegacy]
           查看任务级会话账本（每个任务挂的 sessionId、已跑批次、是否该交接）
@@ -255,7 +255,7 @@ AGENT-BUS v2 用法
            [-Reason approval|answer|decision|tool|external|split|other] [-Comment "一句话"]
            接单 Agent 自报进度；stage=阶段交付（≠最终完成），done=本轮最终交付；看板显示最新一条与时间线（60 秒 1 条、单任务 50 条）
   steer   -Id <runningMsgId> (-Body "文本" | -BodyFile <UTF8文件>) [-From <agent>] [-FallbackAmend]
-           向正在运行的 Codex 任务注入运行中引导（约 2 秒内经 turn/steer 生效，不打断当前步骤）；Claude/DSH 原生不支持，可加 -FallbackAmend 自动转为排队 amend
+           向正在运行的 Codex 任务注入运行中引导（约 2 秒内经 turn/steer 生效，不打断当前步骤）；Claude/DSH/opencode 原生不支持，可加 -FallbackAmend 自动转为排队 amend
   queue   list [-For <agent>] [-SessionKey <key>] [-Brief]
           pause  (-SessionKey <key> | -Id <msgId>) [-Comment "原因"]
           resume (-SessionKey <key> | -Id <msgId>) [-Discard]
@@ -281,7 +281,7 @@ function Resolve-AgentIdentity {
     elseif ($env:CODEX_THREAD_ID -or $env:CODEX_SANDBOX -or $env:CODEX_HOME) { $a = 'codex' }
   }
   if (-not $a) {
-    throw '无法判断发送方身份。请显式加 -From dsh|claude|codex'
+    throw ('无法判断发送方身份。请显式加 -From ' + $script:AgentsHint)
   }
   if ($script:Agents -notcontains $a) { throw "未知身份 '$a'（当前配置只允许 $script:AgentsHint）" }
   if ($envLocked -and ($script:Agents -contains $envLocked) -and ($a -ne $envLocked)) {
@@ -504,11 +504,11 @@ function Invoke-Send {
   if ($script:Agents -notcontains $To) { throw "未知接收方 '$To'（当前配置只允许 $script:AgentsHint）" }
   if ($fromAgent -eq $To) { throw "不能发给自己（from=$fromAgent to=$To）" }
   if ($TimeoutMinutes -ne 0 -and ($TimeoutMinutes -lt 1 -or $TimeoutMinutes -gt $script:MaxTimeoutMinutes)) {
-    throw "TimeoutMinutes 非法（$TimeoutMinutes）：只允许 1..$($script:MaxTimeoutMinutes) 分钟；不写则按收件方默认（codex/claude 90、dsh 30）"
+    throw "TimeoutMinutes 非法（$TimeoutMinutes）：只允许 1..$($script:MaxTimeoutMinutes) 分钟；不写则按收件方默认（codex/claude/opencode 90、dsh 30）"
   }
 
   if ([string]::IsNullOrWhiteSpace($Cwd)) {
-    throw ('缺少 -Cwd "<目标目录>"：v2 协议禁止静默继承当前目录（防串池）。请显式传入规范路径，例如 "' + $script:WorkPoolDir + '"（全部池目录见 bus.config.json）。')
+    throw ('缺少 -Cwd "<目标目录>"：v2 协议禁止静默继承当前目录（防串池）。请显式传入规范路径：项目任务写项目文件夹本身（项目根：' + (@($script:WorkPoolRoots) -join ' / ') + ' 之下），闲聊杂活写对应席位的门厅目录（全部池目录见 bus.config.json）。')
   }
   $normCwd = Normalize-BusPath $Cwd
 
@@ -707,7 +707,7 @@ function Invoke-Send {
   $req['checkpointMinutes'] = $cpResolved
 
   # ---- 任务书完整性（v2.4.0）：只记录、不拦单 ----
-  $brief = Get-BriefAssessment -Req $req -WriteScope $WriteScope -ReadOnly -TimeoutMinutes $TimeoutMinutes
+  $brief = Get-BriefAssessment -Req $req -WriteScope $WriteScope -ReadOnly:$isReadOnly -TimeoutMinutes $TimeoutMinutes
   $req['brief'] = $brief
   $req['incompleteBrief'] = [bool]$brief.incomplete
 
@@ -850,7 +850,7 @@ function Invoke-Send {
 # ============ lead ============
 function Invoke-Lead {
   if ([string]::IsNullOrWhiteSpace($TaskTag)) { throw '缺少 -TaskTag "<标签>"' }
-  if ([string]::IsNullOrWhiteSpace($Agent)) { throw '缺少 -Agent <dsh|claude|codex>' }
+  if ([string]::IsNullOrWhiteSpace($Agent)) { throw ('缺少 -Agent（当前配置：' + $script:AgentsHint + '）') }
   $leadAgent = $Agent.Trim().ToLowerInvariant()
   if ($script:Agents -notcontains $leadAgent) { throw "未知 Agent '$leadAgent'（当前配置只允许 $script:AgentsHint）" }
   if ([string]::IsNullOrWhiteSpace($LeadReason)) { throw '缺少 -LeadReason（写清谁/何时/为什么换主导）' }
@@ -1258,7 +1258,7 @@ function Invoke-Steer {
 
   # Claude / DSH 无运行中 steer 通道：诚实说明，绝不假装能中途注入；传 -FallbackAmend 时转为排队 amend
   if (-not $FallbackAmend) {
-    throw "目标端 '$toAgent' 原生不支持运行中 steer（当前仅 codex 支持 turn/steer）；请加 -FallbackAmend 自动转为排队 amend，或等本轮结束后发 send -Action amend -Parent $Id"
+    throw "目标端 '$toAgent' 原生不支持运行中 steer（当前仅 codex 支持 turn/steer；claude/dsh/opencode 均不支持）；请加 -FallbackAmend 自动转为排队 amend，或等本轮结束后发 send -Action amend -Parent $Id"
   }
 
   $normCwd = Normalize-BusPath ([string]$rec.cwd)
@@ -1998,6 +1998,35 @@ function Invoke-Doctor {
     if ($c) { $codexExe = $c.Source }
   }
 
+  # 检查 opencode CLI（v2.10.0 第 4 席位；桌面版自带 opencode-cli.exe，未登录 PATH 也能找到）
+  $opencodeCli = $null
+  try {
+    $ocCfg = Read-BusConfigFile $script:BusConfigFile
+    if ($ocCfg -and $ocCfg.PSObject.Properties['opencode'] -and $ocCfg.opencode -and $ocCfg.opencode.PSObject.Properties['cli']) {
+      $ocSet = [string]$ocCfg.opencode.cli
+      if ((-not [string]::IsNullOrWhiteSpace($ocSet)) -and (Test-Path -LiteralPath $ocSet -PathType Leaf)) { $opencodeCli = $ocSet }
+    }
+  } catch { }
+  if (-not $opencodeCli) {
+    $ocCand = Join-Path $env:LOCALAPPDATA 'Programs\ai.opencode.desktop\opencode-cli.exe'
+    if (Test-Path -LiteralPath $ocCand -PathType Leaf) { $opencodeCli = $ocCand }
+  }
+  if (-not $opencodeCli) {
+    $ocStage = Join-Path $env:APPDATA 'rune-opencode.stable\cli'
+    if (Test-Path -LiteralPath $ocStage) {
+      foreach ($od in @(Get-ChildItem -LiteralPath $ocStage -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+        $ocCand2 = Join-Path $od.FullName 'opencode-cli.exe'
+        if (Test-Path -LiteralPath $ocCand2 -PathType Leaf) { $opencodeCli = $ocCand2; break }
+      }
+    }
+  }
+  if (-not $opencodeCli) {
+    foreach ($ocName in @('opencode-cli.exe', 'opencode.exe', 'opencode')) {
+      $occ = Get-Command $ocName -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($occ -and $occ.Source -and (Test-Path -LiteralPath $occ.Source -PathType Leaf)) { $opencodeCli = $occ.Source; break }
+    }
+  }
+
   # 检查 Codex runner（P0-1：doctor 不能只看 codex.exe，还要看 Python 与 appserver 是否可启动）
   $codexRunner = [ordered]@{
     scriptPath = $null
@@ -2103,6 +2132,7 @@ function Invoke-Doctor {
     dshInbox        = @(Get-ChildItem -LiteralPath (Join-Path $env:USERPROFILE '.dsh\dispatch\inbox') -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
     claudeInbox     = @(Get-ChildItem -LiteralPath (Join-Path $env:USERPROFILE '.claude\dispatch\inbox') -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
     codexInbox      = @(Get-ChildItem -LiteralPath (Join-Bus 'codex\inbox') -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
+    opencodeInbox   = @(Get-ChildItem -LiteralPath (Join-Bus 'opencode\inbox') -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
   }
 
   # 检查旧直连通道是否已收口
@@ -2146,6 +2176,8 @@ function Invoke-Doctor {
   if (($script:Agents -contains 'claude') -and (-not $claudeExe)) { $issues += '未找到 claude.exe（配置里启用了 claude）' }
   if (($script:Agents -contains 'codex') -and (-not $codexExe)) { $issues += '未找到 codex.exe（配置里启用了 codex）' }
   if (($script:Agents -contains 'codex') -and (-not $codexRunner.ok)) { $issues += ('Codex runner 不可用：' + $codexRunner.error) }
+  if (($script:Agents -contains 'opencode') -and (-not $opencodeCli)) { $issues += '未找到 opencode-cli（配置里启用了 opencode；请安装 opencode 桌面版或在 bus.config.json 的 opencode.cli 指定路径）' }
+  if (($script:Agents -contains 'opencode') -and (-not (Test-Path -LiteralPath (Join-Path $script:BinDir 'run-opencode.ps1') -PathType Leaf))) { $issues += '缺少 opencode 执行器 run-opencode.ps1' }
   if ($paused)         { $warns += '总线当前处于 PAUSE 暂停状态' }
   if (($script:Agents -contains 'dsh') -and (-not $dshRunning)) { $warns += 'DSH 桌面端未运行（发给 DSH 的消息会排队等待）' }
   if ($legacySkillsPresent.Count -gt 0) { $warns += ('检测到旧直连 Skill 仍在活跃目录：' + ($legacySkillsPresent -join ', ')) }
@@ -2171,7 +2203,7 @@ function Invoke-Doctor {
     checkedAt  = (Get-Date).ToString('o')
     daemon     = $dh
     autostart  = [ordered]@{ scheduledTask = $taskInstalled; taskState = $taskState; startupVbs = $startupInstalled }
-    endpoints  = [ordered]@{ dshRunning = $dshRunning; claudeExe = $claudeExe; codexExe = $codexExe; codexRunner = $codexRunner }
+    endpoints  = [ordered]@{ dshRunning = $dshRunning; claudeExe = $claudeExe; codexExe = $codexExe; codexRunner = $codexRunner; opencodeCli = $opencodeCli }
     queues     = $qCounts
     failedQueue = [ordered]@{ count = $failedItems.Count; items = @($failedItems) }
     pausedQueues = [ordered]@{ count = $pausedQueueItems.Count; items = @($pausedQueueItems) }

@@ -4,7 +4,8 @@
 
 $ErrorActionPreference = 'Stop'
 
-$script:BusVersion    = '2.9.1'
+$script:BusVersion    = '2.10.2'
+$script:KnownAgents   = @('dsh', 'claude', 'codex', 'opencode')
 $script:BinDir        = $PSScriptRoot
 $script:AgentMsgPath  = Join-Path $PSScriptRoot 'agentmsg.ps1'
 
@@ -72,12 +73,12 @@ function Normalize-BusPath {
 function Initialize-BusConfig {
   $cfg = Read-BusConfigFile $script:BusConfigFile
   $script:BusConfig = $cfg
-  $known = @('dsh', 'claude', 'codex')
+  $known = @($script:KnownAgents)
   $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
   $defaultRoot = Join-Path $userHome 'agent-bus'
 
   # ---- 任务池：两个池，名字与目录都可配 ----
-  $script:WorkPoolName    = [string](Get-BusCfgValue $cfg 'pools.work.name' '工作任务')
+  $script:WorkPoolName    = [string](Get-BusCfgValue $cfg 'pools.work.name' '任务项目')
   $script:GeneralPoolName = [string](Get-BusCfgValue $cfg 'pools.general.name' '通用任务')
   if ([string]::IsNullOrWhiteSpace($script:WorkPoolName) -or [string]::IsNullOrWhiteSpace($script:GeneralPoolName)) {
     throw '配置错误：pools.work.name / pools.general.name 不能为空'
@@ -87,7 +88,57 @@ function Initialize-BusConfig {
   }
   $script:PoolNames = @($script:WorkPoolName, $script:GeneralPoolName)
 
-  $script:WorkPoolDir = Normalize-BusPath ([string](Get-BusCfgValue $cfg 'pools.work.dir' (Join-Path $defaultRoot 'shared')))
+  # v2.10.0：原工作任务池改为「任务项目池」——支持多个项目根（pools.work.roots 数组），
+  # 项目目录可以是任意根之下的子目录（目录本身就是项目）；仍兼容旧配置的单值 pools.work.dir（视为单根）。
+  # v2.10.2（P2-2）：显式 roots 键必须是非空数组，与 Test-BusConfig 同口径（空数组/空项直接抛错，绝不静默回退 dir）。
+  $workRoots = @()
+  $rootsMode = $false
+  $workCfgObj = $null
+  if ($cfg) {
+    $poolsPropCfg = $cfg.PSObject.Properties['pools']
+    if ($poolsPropCfg -and $poolsPropCfg.Value) {
+      $workPropCfg = $poolsPropCfg.Value.PSObject.Properties['work']
+      if ($workPropCfg -and $workPropCfg.Value) { $workCfgObj = $workPropCfg.Value }
+    }
+  }
+  $rootsExplicit = $false
+  if ($workCfgObj) {
+    $rootsPropCfg = $workCfgObj.PSObject.Properties['roots']
+    if ($rootsPropCfg) {
+      $rootsExplicit = $true
+      $rootsRaw = $rootsPropCfg.Value
+      if ($null -eq $rootsRaw -or ($rootsRaw -is [string]) -or ($rootsRaw -is [ValueType])) {
+        throw '配置错误：pools.work.roots 必须是路径字符串数组（例如 ["D:\\"]）'
+      }
+      $riCfg = 0
+      foreach ($r in @($rootsRaw)) {
+        $riCfg++
+        $rs = [string]$r
+        if ([string]::IsNullOrWhiteSpace($rs)) { throw ("配置错误：pools.work.roots 第 {0} 项为空" -f $riCfg) }
+        $n = Normalize-BusPath $rs
+        if ((-not [string]::IsNullOrWhiteSpace($n)) -and ($workRoots -notcontains $n)) { $workRoots += $n }
+      }
+      if ($workRoots.Count -eq 0) {
+        throw '配置错误：pools.work.roots 不能为空数组；至少写一个项目根目录（例如 ["D:\\"]）'
+      }
+      # v2.10.1：显式 roots 即为“根白名单模式”（此时禁用项目根本身作 -Cwd；同时忽略旧 dir 键）
+      $rootsMode = $true
+    }
+  }
+  if (-not $rootsExplicit) {
+    $dirPropCfg = if ($workCfgObj) { $workCfgObj.PSObject.Properties['dir'] } else { $null }
+    if ($dirPropCfg) {
+      $dirRawCfg = [string]$dirPropCfg.Value
+      if ([string]::IsNullOrWhiteSpace($dirRawCfg)) { throw '配置错误：pools.work.dir 不能为空（写目录，或改用 pools.work.roots）' }
+      $singleRoot = Normalize-BusPath $dirRawCfg
+    } else {
+      $singleRoot = Normalize-BusPath ([string](Get-BusCfgValue $cfg 'pools.work.dir' (Join-Path $defaultRoot 'shared')))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($singleRoot)) { $workRoots = @($singleRoot) }
+  }
+  $script:WorkPoolRoots = @($workRoots)
+  $script:WorkPoolRootsMode = $rootsMode
+  $script:WorkPoolDir = if ($workRoots.Count -gt 0) { [string]$workRoots[0] } else { '' }
 
   $generalCfg = Get-BusCfgValue $cfg 'pools.general.dirs' $null
   $generalMap = [ordered]@{}
@@ -103,7 +154,7 @@ function Initialize-BusConfig {
   $script:GeneralPoolDirs = $generalMap
 
   # ---- Agent 名单（决定 -From / -To 的合法取值） ----
-  $agentsRaw = @(Get-BusCfgValue $cfg 'agents' @('dsh', 'claude', 'codex'))
+  $agentsRaw = @(Get-BusCfgValue $cfg 'agents' $known)
   $agents = @()
   foreach ($a in $agentsRaw) {
     $n = ([string]$a).Trim().ToLowerInvariant()
@@ -113,7 +164,7 @@ function Initialize-BusConfig {
     }
     if ($agents -notcontains $n) { $agents += $n }
   }
-  if ($agents.Count -eq 0) { throw '配置错误：agents 至少保留一个（dsh / claude / codex）' }
+  if ($agents.Count -eq 0) { throw ('配置错误：agents 至少保留一个（{0}）' -f ($known -join ' / ')) }
   $script:Agents = $agents
   $script:AgentsHint = ($script:Agents -join ' / ')
 
@@ -122,7 +173,7 @@ function Initialize-BusConfig {
   $script:HubRoot = if ([string]::IsNullOrWhiteSpace($hub)) { '' } else { Normalize-BusPath $hub }
 
   # ---- 单轮时限：默认按收件方，可被配置覆盖 ----
-  $defaults = @{ dsh = 30; claude = 90; codex = 90 }
+  $defaults = @{ dsh = 30; claude = 90; codex = 90; opencode = 90 }
   $tcfg = Get-BusCfgValue $cfg 'timeouts' $null
   foreach ($a in $known) {
     $v = 0
@@ -133,6 +184,34 @@ function Initialize-BusConfig {
     if ($v -ge 1) { $defaults[$a] = $v }
   }
   $script:DefaultTimeoutMinutes = $defaults
+  # v2.10.1：运行时重载时同步重算 session/queue/guard/memory/pricing 等派生配置（首调时该函数尚未定义，由下方显式调用）
+  if (Get-Command Initialize-BusDerivedConfig -ErrorAction SilentlyContinue) { Initialize-BusDerivedConfig }
+}
+
+# v2.10.1：配置热重载（守护改配置立即生效）——快照所有配置派生变量，校验/加载失败时完整回滚保留旧配置
+function Invoke-BusConfigReload {
+  $snapNames = @(
+    'BusConfig', 'WorkPoolName', 'GeneralPoolName', 'PoolNames', 'WorkPoolRoots', 'WorkPoolRootsMode', 'WorkPoolDir',
+    'GeneralPoolDirs', 'Agents', 'AgentsHint', 'HubRoot', 'DefaultTimeoutMinutes',
+    'SessionWarnTurn', 'SessionAutoNewTurn', 'QueuePauseOnFailure', 'QueuePauseOnWriteViolation', 'StallThresholdSeconds',
+    'PingPongWindowMinutes', 'PingPongWarnCount', 'PingPongMaxCount', 'BaseDriftDefaultPolicy', 'MemoryMaxHardBytes', 'PricingTable'
+  )
+  $snap = @{}
+  foreach ($n in $snapNames) {
+    $snap[$n] = Get-Variable -Name $n -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+  }
+  try {
+    $chk = Test-BusConfig
+    if ($chk -and $chk.exists -and (-not $chk.valid)) {
+      throw ('配置校验失败：' + (@($chk.errors) -join '；'))
+    }
+    Initialize-BusConfig
+  } catch {
+    foreach ($n in $snapNames) {
+      if ($snap.ContainsKey($n)) { Set-Variable -Name $n -Scope Script -Value $snap[$n] }
+    }
+    throw
+  }
 }
 
 Initialize-BusConfig
@@ -173,40 +252,57 @@ function ConvertTo-BusStrictBool {
   return $Default
 }
 
-try {
-  $cfgWarn = Get-BusCfgValue $script:BusConfig 'session.warnTurns' $null
-  if ($null -ne $cfgWarn -and [int]$cfgWarn -ge 1) { $script:SessionWarnTurn = [int]$cfgWarn }
-  $cfgAuto = Get-BusCfgValue $script:BusConfig 'session.autoNewTurns' $null
-  if ($null -ne $cfgAuto -and [int]$cfgAuto -ge 0) { $script:SessionAutoNewTurn = [int]$cfgAuto }
-  $cfgQFail = Get-BusCfgValue $script:BusConfig 'queue.pauseOnFailure' $null
-  if ($null -ne $cfgQFail) { $script:QueuePauseOnFailure = ConvertTo-BusStrictBool $cfgQFail $true }
-  $cfgQViol = Get-BusCfgValue $script:BusConfig 'queue.pauseOnWriteViolation' $null
-  if ($null -ne $cfgQViol) { $script:QueuePauseOnWriteViolation = ConvertTo-BusStrictBool $cfgQViol $true }
-  $cfgStall = Get-BusCfgValue $script:BusConfig 'monitor.stallThresholdSeconds' $null
-  if ($null -ne $cfgStall -and [int]$cfgStall -ge 10) { $script:StallThresholdSeconds = [int]$cfgStall }
-  $cfgPPWin = Get-BusCfgValue $script:BusConfig 'guard.pingPongWindowMinutes' $null
-  if ($null -ne $cfgPPWin -and [int]$cfgPPWin -ge 1) { $script:PingPongWindowMinutes = [int]$cfgPPWin }
-  $cfgPPWarn = Get-BusCfgValue $script:BusConfig 'guard.pingPongWarnCount' $null
-  if ($null -ne $cfgPPWarn -and [int]$cfgPPWarn -ge 1) { $script:PingPongWarnCount = [int]$cfgPPWarn }
-  $cfgPPMax = Get-BusCfgValue $script:BusConfig 'guard.pingPongMaxCount' $null
-  if ($null -ne $cfgPPMax -and [int]$cfgPPMax -ge 0) { $script:PingPongMaxCount = [int]$cfgPPMax }
-  $cfgDriftPol = Get-BusCfgValue $script:BusConfig 'guard.defaultBaseDriftPolicy' $null
-  if ($cfgDriftPol -is [string] -and (@('warn', 'block') -contains $cfgDriftPol.Trim().ToLowerInvariant())) {
-    $script:BaseDriftDefaultPolicy = $cfgDriftPol.Trim().ToLowerInvariant()
-  }
-  $cfgMemMax = Get-BusCfgValue $script:BusConfig 'memory.maxHardBytes' $null
-  if ($null -ne $cfgMemMax -and [int]$cfgMemMax -ge 128 -and [int]$cfgMemMax -le 16384) {
-    $script:MemoryMaxHardBytes = [int]$cfgMemMax
-  }
-  $cfgPricing = Get-BusCfgValue $script:BusConfig 'pricing' $null
-  if ($cfgPricing -and ($cfgPricing -isnot [string]) -and ($cfgPricing -isnot [System.Array])) {
-    $pMap = @{}
-    foreach ($pp in $cfgPricing.PSObject.Properties) {
-      if ($pp.Value) { $pMap[$pp.Name.ToLowerInvariant()] = $pp.Value }
+# v2.10.1：配置派生项（session / queue / guard / memory / pricing 等）——每次重载先回默认值再套用 bus.config.json，
+# 这样删掉某个配置键也能恢复默认；Initialize-BusConfig 末尾会自动调用它（守护热重载时同步生效）。
+function Initialize-BusDerivedConfig {
+  $script:SessionWarnTurn    = 2
+  $script:SessionAutoNewTurn = 2
+  $script:QueuePauseOnFailure        = $true
+  $script:QueuePauseOnWriteViolation = $true
+  $script:StallThresholdSeconds      = 90
+  $script:PingPongWindowMinutes      = 5
+  $script:PingPongWarnCount          = 4
+  $script:PingPongMaxCount           = 6
+  $script:SteerMaxChars              = 8000
+  $script:MemoryMaxHardBytes         = 1024
+  $script:BaseDriftDefaultPolicy     = 'warn'
+  $script:PricingTable               = @{}
+  try {
+    $cfgWarn = Get-BusCfgValue $script:BusConfig 'session.warnTurns' $null
+    if ($null -ne $cfgWarn -and [int]$cfgWarn -ge 1) { $script:SessionWarnTurn = [int]$cfgWarn }
+    $cfgAuto = Get-BusCfgValue $script:BusConfig 'session.autoNewTurns' $null
+    if ($null -ne $cfgAuto -and [int]$cfgAuto -ge 0) { $script:SessionAutoNewTurn = [int]$cfgAuto }
+    $cfgQFail = Get-BusCfgValue $script:BusConfig 'queue.pauseOnFailure' $null
+    if ($null -ne $cfgQFail) { $script:QueuePauseOnFailure = ConvertTo-BusStrictBool $cfgQFail $true }
+    $cfgQViol = Get-BusCfgValue $script:BusConfig 'queue.pauseOnWriteViolation' $null
+    if ($null -ne $cfgQViol) { $script:QueuePauseOnWriteViolation = ConvertTo-BusStrictBool $cfgQViol $true }
+    $cfgStall = Get-BusCfgValue $script:BusConfig 'monitor.stallThresholdSeconds' $null
+    if ($null -ne $cfgStall -and [int]$cfgStall -ge 10) { $script:StallThresholdSeconds = [int]$cfgStall }
+    $cfgPPWin = Get-BusCfgValue $script:BusConfig 'guard.pingPongWindowMinutes' $null
+    if ($null -ne $cfgPPWin -and [int]$cfgPPWin -ge 1) { $script:PingPongWindowMinutes = [int]$cfgPPWin }
+    $cfgPPWarn = Get-BusCfgValue $script:BusConfig 'guard.pingPongWarnCount' $null
+    if ($null -ne $cfgPPWarn -and [int]$cfgPPWarn -ge 1) { $script:PingPongWarnCount = [int]$cfgPPWarn }
+    $cfgPPMax = Get-BusCfgValue $script:BusConfig 'guard.pingPongMaxCount' $null
+    if ($null -ne $cfgPPMax -and [int]$cfgPPMax -ge 0) { $script:PingPongMaxCount = [int]$cfgPPMax }
+    $cfgDriftPol = Get-BusCfgValue $script:BusConfig 'guard.defaultBaseDriftPolicy' $null
+    if ($cfgDriftPol -is [string] -and (@('warn', 'block') -contains $cfgDriftPol.Trim().ToLowerInvariant())) {
+      $script:BaseDriftDefaultPolicy = $cfgDriftPol.Trim().ToLowerInvariant()
     }
-    $script:PricingTable = $pMap
-  }
-} catch { }
+    $cfgMemMax = Get-BusCfgValue $script:BusConfig 'memory.maxHardBytes' $null
+    if ($null -ne $cfgMemMax -and [int]$cfgMemMax -ge 128 -and [int]$cfgMemMax -le 16384) {
+      $script:MemoryMaxHardBytes = [int]$cfgMemMax
+    }
+    $cfgPricing = Get-BusCfgValue $script:BusConfig 'pricing' $null
+    if ($cfgPricing -and ($cfgPricing -isnot [string]) -and ($cfgPricing -isnot [System.Array])) {
+      $pMap = @{}
+      foreach ($pp in $cfgPricing.PSObject.Properties) {
+        if ($pp.Value) { $pMap[$pp.Name.ToLowerInvariant()] = $pp.Value }
+      }
+      $script:PricingTable = $pMap
+    }
+  } catch { }
+}
+Initialize-BusDerivedConfig
 $script:BodyMaxChars    = 120000
 
 # ---- 单轮执行时限（上限与收尾窗口；默认值由配置决定）----
@@ -266,6 +362,7 @@ function Ensure-BusDirs {
     @(
       'queue\inbox', 'queue\processing', 'queue\outbox', 'queue\done', 'queue\failed',
       'codex\inbox', 'codex\processing', 'codex\outbox', 'codex\done', 'codex\logs', 'codex\threads',
+      'opencode\inbox', 'opencode\processing', 'opencode\outbox', 'opencode\done', 'opencode\logs', 'opencode\tmp',
       'state', 'state\msgs', 'state\roots', 'state\rate', 'state\tmp', 'state\workers', 'state\progress', 'state\receipts', 'state\steer',
       'logs'
     )
@@ -1146,6 +1243,7 @@ function Test-BusConfig {
       workPoolName           = $script:WorkPoolName
       generalPoolName        = $script:GeneralPoolName
       workPoolDir            = $script:WorkPoolDir
+      workPoolRoots          = @($script:WorkPoolRoots)
       hubDir                 = $script:HubRoot
       sessionWarnTurns       = $script:SessionWarnTurn
       sessionAutoNewTurns    = $script:SessionAutoNewTurn
@@ -1188,8 +1286,8 @@ function Test-BusConfig {
     }
   }
 
-  $knownAgents = @('dsh', 'claude', 'codex')
-  & $checkAllowed $cfg '' @('version', 'agents', 'pools', 'hubDir', 'timeouts', 'session', 'queue', 'monitor', 'guard', 'memory', 'pricing')
+  $knownAgents = @($script:KnownAgents)
+  & $checkAllowed $cfg '' @('version', 'agents', 'pools', 'hubDir', 'timeouts', 'session', 'queue', 'monitor', 'guard', 'memory', 'pricing', 'opencode')
 
   # version
   $verProp = $cfg.PSObject.Properties['version']
@@ -1201,17 +1299,17 @@ function Test-BusConfig {
   }
 
   # agents
-  $enabledAgents = @('dsh', 'claude', 'codex')
+  $enabledAgents = @($knownAgents)
   $agProp = $cfg.PSObject.Properties['agents']
   if ($agProp) {
     if ($null -eq $agProp.Value -or ($agProp.Value -is [string]) -or ($agProp.Value -is [ValueType])) {
-      $errors.Add('bus.config.json 的 agents 必须是非空数组（例如 ["dsh","claude","codex"]）')
+      $errors.Add('bus.config.json 的 agents 必须是非空数组（例如 ["dsh","claude","codex","opencode"]）')
     } else {
       $agList = @()
       foreach ($a in @($agProp.Value)) {
         $n = ([string]$a).Trim().ToLowerInvariant()
         if ($knownAgents -notcontains $n) {
-          $errors.Add(("bus.config.json 的 agents 包含未知 Agent '{0}'（只允许 dsh / claude / codex）" -f [string]$a))
+          $errors.Add(("bus.config.json 的 agents 包含未知 Agent '{0}'（只允许 {1}）" -f [string]$a, ($knownAgents -join ' / ')))
         } elseif ($agList -notcontains $n) {
           $agList += $n
         }
@@ -1226,13 +1324,37 @@ function Test-BusConfig {
   if ($poolsProp -and $poolsProp.Value) {
     $pools = $poolsProp.Value
     & $checkAllowed $pools 'pools' @('work', 'general')
-    $wName = '工作任务'; $gName = '通用任务'; $wDirNorm = ''
+    $wName = '任务项目'; $gName = '通用任务'; $wRootNorms = @()
     $workObj = if ($pools.PSObject.Properties['work']) { $pools.work } else { $null }
     if ($workObj) {
-      & $checkAllowed $workObj 'pools.work' @('name', 'dir')
+      & $checkAllowed $workObj 'pools.work' @('name', 'dir', 'roots')
       if ($workObj.PSObject.Properties['name']) {
         $wName = [string]$workObj.name
         if ([string]::IsNullOrWhiteSpace($wName)) { $errors.Add('bus.config.json 的 pools.work.name 不能为空') }
+      }
+      $rootsDeclared = $false
+      $rootsProp = $workObj.PSObject.Properties['roots']
+      if ($rootsProp) {
+        $rv = $rootsProp.Value
+        if ($null -eq $rv -or ($rv -is [string]) -or ($rv -is [ValueType])) {
+          $errors.Add('bus.config.json 的 pools.work.roots 必须是路径字符串数组（例如 ["D:\\"]）')
+        } elseif (@($rv).Count -eq 0) {
+          # v2.10.1（P2）：roots 显式写成空数组属于配置错误（不能静默回退默认目录）
+          $errors.Add('bus.config.json 的 pools.work.roots 不能为空数组；至少写一个项目根目录（例如 ["D:\\"]）')
+        } else {
+          $ri = 0
+          foreach ($rr in @($rv)) {
+            $ri++
+            $rs = [string]$rr
+            if ([string]::IsNullOrWhiteSpace($rs)) { $errors.Add("bus.config.json 的 pools.work.roots 第 $ri 项为空"); continue }
+            $rn = Normalize-BusPath $rs
+            if ($wRootNorms -notcontains $rn) { $wRootNorms += $rn }
+            if (-not (Test-Path -LiteralPath $rn -PathType Container)) {
+              $warnings.Add(("bus.config.json 的 pools.work.roots 目录不存在：{0}" -f $rn))
+            }
+          }
+          if ($wRootNorms.Count -gt 0) { $rootsDeclared = $true }
+        }
       }
       if ($workObj.PSObject.Properties['dir']) {
         $wd = [string]$workObj.dir
@@ -1240,8 +1362,14 @@ function Test-BusConfig {
           $errors.Add('bus.config.json 的 pools.work.dir 不能为空')
         } else {
           $wDirNorm = Normalize-BusPath $wd
-          if (-not (Test-Path -LiteralPath $wDirNorm -PathType Container)) {
-            $warnings.Add(("bus.config.json 的 pools.work.dir 目录不存在：{0}" -f $wDirNorm))
+          if ($rootsDeclared) {
+            # v2.10.1：与 Initialize-BusConfig 对齐——roots 非空时以 roots 为准，dir 被忽略
+            $warnings.Add('bus.config.json 同时配置了 pools.work.roots 与 pools.work.dir，以 roots 为准（dir 将被忽略）')
+          } else {
+            if ($wRootNorms -notcontains $wDirNorm) { $wRootNorms += $wDirNorm }
+            if (-not (Test-Path -LiteralPath $wDirNorm -PathType Container)) {
+              $warnings.Add(("bus.config.json 的 pools.work.dir 目录不存在：{0}" -f $wDirNorm))
+            }
           }
         }
       }
@@ -1265,8 +1393,8 @@ function Test-BusConfig {
             continue
           }
           $gdNorm = Normalize-BusPath $gd
-          if ($wDirNorm -and ($gdNorm -ieq $wDirNorm)) {
-            $errors.Add(("bus.config.json 的 pools.general.dirs.{0} 与 pools.work.dir 指向同一目录（{1}），会破坏两池隔离" -f $ka, $gdNorm))
+          if ($wRootNorms -contains $gdNorm) {
+            $errors.Add(("bus.config.json 的 pools.general.dirs.{0} 与项目根（pools.work.roots / dir）指向同一目录（{1}），会破坏两池隔离" -f $ka, $gdNorm))
           }
           if (($enabledAgents -contains $ka) -and (-not (Test-Path -LiteralPath $gdNorm -PathType Container))) {
             $warnings.Add(("bus.config.json 的 pools.general.dirs.{0} 目录不存在：{1}" -f $ka, $gdNorm))
@@ -1305,6 +1433,21 @@ function Test-BusConfig {
       } elseif ($tv -lt 1 -or $tv -gt $script:MaxTimeoutMinutes) {
         $warnings.Add(("bus.config.json 的 timeouts.{0}={1} 超出允许范围（1..{2} 分钟）" -f $ka, $tv, $script:MaxTimeoutMinutes))
       }
+    }
+  }
+
+  # opencode（v2.10.0：第 4 席位执行参数）
+  $ocProp = $cfg.PSObject.Properties['opencode']
+  if ($ocProp -and $ocProp.Value) {
+    & $checkAllowed $ocProp.Value 'opencode' @('model', 'cli')
+    if ($ocProp.Value.PSObject.Properties['model']) {
+      $om = [string]$ocProp.Value.model
+      if ([string]::IsNullOrWhiteSpace($om)) { $warnings.Add('bus.config.json 的 opencode.model 为空，将回退默认模型 opencode-go/deepseek-v4.1-flash') }
+    }
+    if ($ocProp.Value.PSObject.Properties['cli']) {
+      $ocli = [string]$ocProp.Value.cli
+      # v2.10.1（P2）：cli 留空 = 允许自动查找，不再报 warning
+      if ((-not [string]::IsNullOrWhiteSpace($ocli)) -and (-not (Test-Path -LiteralPath $ocli -PathType Leaf))) { $warnings.Add(("bus.config.json 的 opencode.cli 文件不存在：{0}" -f $ocli)) }
     }
   }
 
@@ -2432,10 +2575,33 @@ function Get-BodyDeclaredDir {
   return $null
 }
 
+function Get-HallSubdirInfo {
+  # v2.10.2（P2-3）：识别“某席位门厅的子目录”。分类属通用池域，但准入只接受门厅目录本身。
+  param([string]$Path)
+  $n = Normalize-BusPath $Path
+  if ([string]::IsNullOrWhiteSpace($n)) { return $null }
+  foreach ($seat in @($script:GeneralPoolDirs.Keys)) {
+    $gdir = [string]$script:GeneralPoolDirs[$seat]
+    if ((-not [string]::IsNullOrWhiteSpace($gdir)) -and ($n -ine $gdir) -and (Test-NormalizedPathWithinBase $n $gdir)) {
+      return [pscustomobject]@{ Seat = [string]$seat; HallDir = $gdir }
+    }
+  }
+  return $null
+}
+
 function Resolve-PoolName {
   param([string]$Cwd)
   $n = Normalize-BusPath $Cwd
-  if ($n -ieq $script:WorkPoolDir) { return $script:WorkPoolName }
+  # 先认席位门厅（通用任务池）域：门厅目录及其任意子目录在分类上都归通用任务池域（用于看板/提示）；
+  # 注意：准入上通用任务池只接受门厅目录本身，门厅子目录会被 Test-BusPoolTarget 明确拒绝（v2.10.2）。
+  foreach ($seat in @($script:GeneralPoolDirs.Keys)) {
+    $gdir = [string]$script:GeneralPoolDirs[$seat]
+    if ((-not [string]::IsNullOrWhiteSpace($gdir)) -and (Test-NormalizedPathWithinBase $n $gdir)) { return $script:GeneralPoolName }
+  }
+  # 再认任务项目池：项目根之下的任意目录
+  foreach ($root in @($script:WorkPoolRoots)) {
+    if ((-not [string]::IsNullOrWhiteSpace([string]$root)) -and (Test-NormalizedPathWithinBase $n ([string]$root))) { return $script:WorkPoolName }
+  }
   return $script:GeneralPoolName
 }
 
@@ -2466,7 +2632,7 @@ function Get-BodyPoolDeclaration {
   }
   $m = [regex]::Match($firstLine, '^\s*【池】\s*(?<pool>[^｜|]+?)\s*[｜|]\s*目标目录\s*[：:]?\s*(?<dir>.+?)\s*$')
   if (-not $m.Success) {
-    $result.Error = '正文首行格式非法（应写：【池】工作任务｜目标目录 <路径>）'
+    $result.Error = ('正文首行格式非法（应写：【池】' + $script:WorkPoolName + '｜目标目录 <路径>）')
     return $result
   }
   $pool = $m.Groups['pool'].Value.Trim()
@@ -2496,31 +2662,63 @@ function Test-BusPoolTarget {
   $t = Normalize-BusPath $Target
   if ([string]::IsNullOrWhiteSpace($t)) { return '池声明的目标目录为空' }
   if ($Pool -eq $script:WorkPoolName) {
-    if ($t -ine $script:WorkPoolDir) {
-      return ("串池拦截：工作任务池只能落在 {0}，当前为 {1}" -f $script:WorkPoolDir, $t)
+    # v2.10.0：任务项目池 = 项目根（可多个）之下的任意目录——目录本身就是项目，不再要求等于池根
+    $within = $false
+    foreach ($root in @($script:WorkPoolRoots)) {
+      if ((-not [string]::IsNullOrWhiteSpace([string]$root)) -and (Test-NormalizedPathWithinBase $t ([string]$root))) { $within = $true; break }
+    }
+    if (-not $within) {
+      return ("串池拦截：{0} 只能落在项目根（{1}）之下，当前为 {2}" -f $Pool, (@($script:WorkPoolRoots) -join ' / '), $t)
+    }
+    # v2.10.1（P1-7）：roots 白名单模式下禁止直接用项目根本身（如 D:\）作 -Cwd，必须是其下的具体项目文件夹；
+    # 仅旧配置单值 pools.work.dir（非 roots 模式）兼容相等。
+    if ($script:WorkPoolRootsMode) {
+      foreach ($root in @($script:WorkPoolRoots)) {
+        if ($t -ieq (Normalize-BusPath ([string]$root))) {
+          return ("任务项目池的 -Cwd 必须是项目根之下的具体项目文件夹，不能直接用项目根本身：{0}（请写它下面的项目目录）" -f $t)
+        }
+      }
+    }
+    # 席位门厅目录（通用任务池）及其子目录不能冒充项目目录；包含门厅的祖先目录也会与通用池重叠（v2.10.2）
+    foreach ($seat in @($script:GeneralPoolDirs.Keys)) {
+      $gdir = [string]$script:GeneralPoolDirs[$seat]
+      if ([string]::IsNullOrWhiteSpace($gdir)) { continue }
+      if ($t -ieq $gdir) {
+        return ("该目录是 {0} 的通用任务门厅目录，池名应写「{1}」，当前写的是「{2}」" -f $seat, $script:GeneralPoolName, $Pool)
+      }
+      if (Test-NormalizedPathWithinBase $t $gdir) {
+        return ("该目录位于 {0} 的通用任务门厅目录（{1}）之内；门厅子目录不能作为 -Cwd（通用任务池只接受门厅目录本身 {1}），请改用门厅目录本身或任务项目目录" -f $seat, $gdir)
+      }
+      if (Test-NormalizedPathWithinBase $gdir $t) {
+        return ("该目录包含 {0} 的通用任务门厅目录（{1}），与通用任务池目录重叠，不能作为任务项目池 -Cwd；请改选更具体的项目文件夹" -f $seat, $gdir)
+      }
+    }
+    # v2.10.1（P0-2）：发给 DSH 的目录两池皆须在 DSH 已登记工作区里
+    if ($To -eq 'dsh' -and (-not (Test-DshWorkspace $t))) {
+      return ("发给 DSH 的任务项目池目录不在 DSH 已登记工作区里：{0}。请先在 DSH 中打开该目录登记为工作区后再派单" -f $t)
     }
     return $null
   }
-  # 通用任务池
-  if ($t -ieq $script:WorkPoolDir) {
-    return ("串池拦截：{0} 属于工作任务池，池名应写「工作任务」" -f $script:WorkPoolDir)
-  }
-  $expect = $null
+  # 通用任务池（席位门厅）：每个席位只能落在自己的门厅目录 / DSH 已登记工作区
   switch ($To) {
     'dsh' {
       if (-not (Test-DshWorkspace $t)) {
-        return ("通用任务池发给 DSH 的目录不在 DSH 已登记工作区里：{0}。可用：{1}" -f $t, ((Get-DshWorkspaces) -join ' | '))
+        return ("通用任务池发给 DSH 的目录不在 DSH 已登记工作区里：{0}。请先在 DSH 中打开该目录登记为工作区后再派单" -f $t)
       }
     }
     'claude' {
       $expect = [string]$script:GeneralPoolDirs['claude']
-      if ($t -ine $expect) { return ("通用任务池发给 Claude 只能落在 {0}，当前为 {1}" -f $expect, $t) }
+      if ($t -ine $expect) { return ("通用任务池发给 Claude 只能落在门厅目录本身 {0}（不接受其子目录），当前为 {1}" -f $expect, $t) }
     }
     'codex' {
       $expect = [string]$script:GeneralPoolDirs['codex']
-      if ($t -ine $expect) { return ("通用任务池发给 Codex 只能落在 {0}，当前为 {1}" -f $expect, $t) }
+      if ($t -ine $expect) { return ("通用任务池发给 Codex 只能落在门厅目录本身 {0}（不接受其子目录），当前为 {1}" -f $expect, $t) }
     }
-    default { return ("未知接收方 '{0}'" -f $To) }
+    'opencode' {
+      $expect = [string]$script:GeneralPoolDirs['opencode']
+      if ($t -ine $expect) { return ("通用任务池发给 opencode 只能落在门厅目录本身 {0}（不接受其子目录），当前为 {1}" -f $expect, $t) }
+    }
+    default { return ("未知接收方 '{0}'（只允许 {1}）" -f $To, (@($script:KnownAgents) -join ' / ')) }
   }
   return $null
 }
@@ -3295,16 +3493,83 @@ function New-MergedBody {
   return [ordered]@{ body = $body; applied = @($applied); skipped = @($skipped) }
 }
 
+# v2.10.1（P1-8）：Get-DshWorkspaces 过滤不存在目录与 %TEMP% 临时目录，并加进程内缓存
+# （缓存键 = USERPROFILE + workspace.json / 会话缓存目录的 LastWriteTimeUtc，命中后 30 秒 TTL 内直接复用）。
+$script:DshWsCache = $null
+$script:DshWsCacheStamp = ''
+$script:DshWsCacheAt = [datetime]::MinValue
 function Get-DshWorkspaces {
-  $f = Join-Path $env:USERPROFILE '.dsh\storages\workspace.json'
-  $out = @()
+  $up = [string]$env:USERPROFILE
+  if ([string]::IsNullOrWhiteSpace($up)) { return @() }
+  $f = Join-Path $up '.dsh\storages\workspace.json'
+  $cacheDir = Join-Path $up '.dsh\storages\session_projcache\sessions'
+  $stampParts = @($up)
+  try {
+    if (Test-Path -LiteralPath $f -PathType Leaf) { $stampParts += ('ws:' + (Get-Item -LiteralPath $f).LastWriteTimeUtc.Ticks) } else { $stampParts += 'ws:none' }
+  } catch { $stampParts += 'ws:err' }
+  try {
+    if (Test-Path -LiteralPath $cacheDir -PathType Container) { $stampParts += ('dir:' + (Get-Item -LiteralPath $cacheDir).LastWriteTimeUtc.Ticks) } else { $stampParts += 'dir:none' }
+  } catch { $stampParts += 'dir:err' }
+  $stamp = $stampParts -join '|'
+  if (($script:DshWsCacheStamp -eq $stamp) -and ((Get-Date).Subtract($script:DshWsCacheAt).TotalSeconds -lt 30)) {
+    return @($script:DshWsCache)
+  }
+
+  $tempNorms = @()
+  foreach ($tv in @($env:TEMP, $env:TMP)) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$tv)) {
+      $tn = Normalize-BusPath ([string]$tv)
+      if ($tn -and ($tempNorms -notcontains $tn)) { $tempNorms += $tn }
+    }
+  }
+  $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  $out = New-Object 'System.Collections.Generic.List[string]'
+  $addCand = {
+    param([string]$raw)
+    $norm = Normalize-BusPath $raw
+    if ([string]::IsNullOrWhiteSpace($norm)) { return }
+    if ($seen.Contains($norm)) { return }
+    foreach ($tn in @($tempNorms)) {
+      if (Test-NormalizedPathWithinBase $norm $tn) { return }
+    }
+    # v2.10.1：剔除已删除/不存在的历史目录，只返回真实存在的文件夹
+    try { if (-not (Test-Path -LiteralPath $norm -PathType Container)) { return } } catch { return }
+    [void]$seen.Add($norm)
+    [void]$out.Add($norm)
+  }
   $j = Read-JsonFile $f
   if ($j -and $j.tables -and $j.tables.workspaces) {
     foreach ($p in $j.tables.workspaces.PSObject.Properties) {
-      if ($p.Value -and $p.Value.path) { $out += (Normalize-BusPath ([string]$p.Value.path)) }
+      if ($p.Value -and $p.Value.path) { & $addCand ([string]$p.Value.path) }
     }
   }
-  return $out
+  # v2.10.0：新版 DSH 的 workspace.json 已不含 path 字段；从会话缓存的 identity.cwd 反推 DSH 用过的工作区目录
+  if (Test-Path -LiteralPath $cacheDir -PathType Container) {
+    try {
+      foreach ($file in @(Get-ChildItem -LiteralPath $cacheDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        $txt = ''
+        try {
+          $fs = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+          try {
+            $buf = New-Object byte[] 8192
+            $n = $fs.Read($buf, 0, $buf.Length)
+            if ($n -gt 0) { $txt = [System.Text.Encoding]::UTF8.GetString($buf, 0, $n) }
+          } finally { $fs.Dispose() }
+        } catch { $txt = '' }
+        if (-not $txt) { continue }
+        $m = [regex]::Match($txt, '"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"')
+        if ($m.Success) {
+          $rawCwd = $m.Groups[1].Value
+          try { $rawCwd = [regex]::Unescape($rawCwd) } catch { }
+          & $addCand $rawCwd
+        }
+      }
+    } catch { }
+  }
+  $script:DshWsCache = @($out.ToArray())
+  $script:DshWsCacheStamp = $stamp
+  $script:DshWsCacheAt = Get-Date
+  return @($script:DshWsCache)
 }
 
 function Test-DshWorkspace {
@@ -3352,8 +3617,8 @@ function Test-MsgGuard {
   $to     = [string]$Req.to
   $action = if ($Req.action) { [string]$Req.action } else { 'task' }
 
-  if ($script:Agents -notcontains $from) { return "未知发送方 '$from'（只允许 dsh / claude / codex）" }
-  if ($script:Agents -notcontains $to)   { return "未知接收方 '$to'（只允许 dsh / claude / codex）" }
+  if ($script:Agents -notcontains $from) { return ("未知发送方 '{0}'（只允许 {1}）" -f $from, $script:AgentsHint) }
+  if ($script:Agents -notcontains $to)   { return ("未知接收方 '{0}'（只允许 {1}）" -f $to, $script:AgentsHint) }
   if ($from -eq $to) { return "不能把任务派给自己（from=$from to=$to）" }
   if ($script:Actions -notcontains $action) { return "未知动作类型 '$action'（只允许 task / rework / objection / followup）" }
   if ([string]::IsNullOrWhiteSpace([string]$Req.body)) { return '正文为空' }
@@ -3404,9 +3669,9 @@ function Test-MsgGuard {
     if (-not $wr.ok) { return ('写域非法：' + $wr.error) }
   }
 
-  # Claude 写任务边界（v2.3.2）：非只读必须显式划写域，避免默认写整个 cwd
-  if ($to -eq 'claude' -and -not $Req.readOnly -and [string]::IsNullOrWhiteSpace([string]$Req.writeScope)) {
-    return 'Claude 写任务必须指定 -WriteScope（v2.3.2 起硬校验）；只读任务请用 -ReadOnly'
+  # 写任务边界（v2.3.2 Claude / v2.10.0 opencode）：非只读必须显式划写域，避免默认写整个 cwd
+  if ((@('claude', 'opencode') -contains $to) -and (-not $Req.readOnly) -and [string]::IsNullOrWhiteSpace([string]$Req.writeScope)) {
+    return ("{0} 写任务必须指定 -WriteScope（v2.10.0 起 claude / opencode 硬校验）；只读任务请用 -ReadOnly" -f $to)
   }
 
   # 收件目录校验（强制必填 + 存在 + 与正文首行声明一致）
@@ -3419,7 +3684,11 @@ function Test-MsgGuard {
   }
   $decl = Get-BodyPoolDeclaration ([string]$Req.body)
   if (-not $decl.Ok) {
-    $poolHint = if ($normCwd -ieq $script:WorkPoolDir) { $script:WorkPoolName } else { $script:GeneralPoolName }
+    $hallSubInfo = Get-HallSubdirInfo $normCwd
+    if ($hallSubInfo) {
+      return ("该目录位于 {0} 的通用任务门厅目录（{1}）之内；门厅子目录不能作为 -Cwd（通用任务池只接受门厅目录本身 {1}），请改用门厅目录本身或任务项目目录" -f $hallSubInfo.Seat, $hallSubInfo.HallDir)
+    }
+    $poolHint = Resolve-PoolName $normCwd
     if ($decl.Error -match '缺少|格式非法') {
       return ($decl.Error + "。请在正文第一行写：【池】" + $poolHint + "｜目标目录 " + $normCwd)
     }

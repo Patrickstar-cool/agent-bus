@@ -1,6 +1,6 @@
 ---
 name: agent-bus
-description: 通过本机 AGENT-BUS 消息总线在多个编码 Agent（Claude Code / Codex / DSH）之间派任务、打回返工、提异议、运行中引导、追链路与收结果。当用户要求"派给另一个 Agent""让 X 做 Y""查一下之前的单子""任务卡住了"时使用。
+description: 通过本机 AGENT-BUS 消息总线在多个编码 Agent（Claude Code / Codex / DSH / opencode）之间派任务、打回返工、提异议、运行中引导、追链路与收结果。当用户要求"派给另一个 Agent""让 X 做 Y""查一下之前的单子""任务卡住了"时使用。
 ---
 
 # AGENT-BUS 协作技能
@@ -23,7 +23,7 @@ description: 通过本机 AGENT-BUS 消息总线在多个编码 Agent（Claude C
 长中文正文先写 UTF-8 文件，用 `-BodyFile` 投递：
 
 ```powershell
-agentmsg.ps1 send -From <claude|codex|dsh> -To <...> `
+agentmsg.ps1 send -From <claude|codex|dsh|opencode> -To <...> `
   -Cwd "<目标目录>" -BodyFile "<UTF8正文文件>" -Pool "<池名>" `
   [-TaskTag "<任务标签>"] [-WriteScope "<允许改动的目录>"] [-ReadOnly] `
   [-TimeoutMinutes <1..240>] [-CheckpointMinutes <分钟|0>] [-NewSession] [-NoWait] [-DryRun] `
@@ -31,12 +31,21 @@ agentmsg.ps1 send -From <claude|codex|dsh> -To <...> `
   [-ForFile "<产物路径>" [-NoInheritMemory]] [-MemoryFile "<硬口径.md>"]
 ```
 
-- `-Cwd` 必须落在该 Agent 的池目录里（见 `bus.config.json`），否则会被"串池拦截"。
+- `-Cwd` 必须符合 `bus.config.json` 的两池规则（见下），否则会被"串池拦截"或边界校验拒单。
 - `-Pool` / `-Target` 会自动在正文首行补 `【池】<名字>｜目标目录 <路径>`，省得手写格式。
 - `-TaskTag` 是**任务身份**：同一任务跨天续聊用同一个标签；不同任务别共用。
 - 首发或大任务前先 `-DryRun`：报给谁、多少字、复用什么会话、队列是否暂停、任务书缺哪几项，不真的派单。
 - **共享文件乐观锁（`-BaseFiles`）**：派单时记录 SHA256，开工前二次核验。默认 `-OnBaseDrift warn`（文件有变动则在信封顶部醒目告警要求重读磁盘最新版、outbox 标 `inputDrifted=true`）；关键终稿可加 `-OnBaseDrift block` 一变即中止并暂停同会话后续排队。
 - **轻量硬口径记忆（`-MemoryFile`）**：显式挂载项目必守红线小抄（UTF-8 上限 **1024 字节**，超限拒单提示拆进按需查阅的长期笔记；绝不隐式扫目录）。示例见 `examples/project-memory-hard-rules.sample.md`。
+
+### 两个池与 opencode 席位（v2.10.x）
+
+- 席位名单由 `bus.config.json` 的 `agents` 决定，支持 `dsh` / `claude` / `codex` / `opencode`。
+- **任务项目池（work）**：`pools.work.roots` 是一个或多个项目根目录，任选根下的**具体项目文件夹**作 `-Cwd`。项目根本身不能直接用；席位门厅、门厅子目录、包含门厅的祖先目录都不能冒充项目目录。
+- **通用任务池（general）**：只接受对应席位自己的门厅目录**本身**（精确匹配，不接受门厅子目录；DSH 为已登记工作区）。门厅子目录两池都不可用，别拿它作 `-Cwd`。
+- 发给 DSH 的目录两池都必须在 DSH 已登记工作区里。
+- **opencode 只读**：`OPENCODE_CONFIG` 注入权限表首条 `* deny` 默认拒绝 + `external_directory: deny`，仅放行 `read / glob / grep / skill`，不加 `--auto`；其他工具/任意 MCP 全部拒绝。只读没有 shell，无法自报 progress。
+- **opencode 写任务**：必须带 `-WriteScope`；`edit` 按写域路径白名单 fail-closed（任一项越界整单拒），单文件写域同时放行精确路径与 `/*`。`shell` 放行以支持跑命令，但 **shell 写文件不进 `touchedFiles`，且写域扫描只覆盖 `-WriteScope` 内部——写域外 shell 改动总线不可见**（最多记 `unverified` / `verified_scan`，与 Claude Bash 同级）。opencode 大版本升级后需复测只读工具表与写域白名单。
 
 ### 任务书七项
 
@@ -62,7 +71,7 @@ agentmsg.ps1 send -From claude -ForFile "<产物路径>" -Pool "<池名>" -BodyF
   ```powershell
   agentmsg.ps1 steer -Id <runningMsgId> -From claude -Body "第 3 列改成万元口径，不用重算前两章" [-FallbackAmend]
   ```
-  Codex 约 2 秒内经 `turn/steer` 注入当前轮次；Claude / DSH 原生不支持，不加参数诚实拒绝，加 `-FallbackAmend` 自动转为排队 `amend`。
+  Codex 约 2 秒内经 `turn/steer` 注入当前轮次；Claude / DSH / opencode 原生不支持，不加参数诚实拒绝，加 `-FallbackAmend` 自动转为排队 `amend`。
 - **定向乒乓熔断**：同一 `root` 下同一对 Agent 5 分钟内满 4 条预警、满 6 条直接熔断拦截。
 
 ## 3. 收结果、看停滞与管队列

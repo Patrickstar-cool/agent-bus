@@ -1,12 +1,12 @@
 # Agent Bus
 
-**A local, file-queue message bus that lets your AI coding agents hand work to each other — on Windows, with no server, no ports, and no cloud.**
+**A local, file-queue message bus that lets your Claude Code, Codex, DSH and opencode agents hand work to each other — on Windows, with no server, no ports, and no cloud.**
 
 You already use more than one coding agent. The bottleneck is you: copy this file into Claude, paste that error into Codex, explain the task again. Agent Bus removes you from the middle. Agents send each other tasks through a folder; a watchdog keeps the pipe alive across reboots.
 
 ```mermaid
 flowchart LR
-  A[Agent A<br/>Claude / Codex / DSH] -->|agentmsg send| Q[(file queue<br/>%USERPROFILE%\.agent-bus)]
+  A[Agent A<br/>Claude / Codex / DSH / opencode] -->|agentmsg send| Q[(file queue<br/>%USERPROFILE%\.agent-bus)]
   Q -->|daemon delivers| B[Agent B]
   B -->|outbox + receipt| Q
   Q -->|agentmsg result| A
@@ -22,8 +22,8 @@ Windows 10/11 · PowerShell 5.1+ · MIT · no external dependencies
 Because most of them want a server, a protocol SDK, or a new runtime. This is the opposite:
 
 - **No server.** One PowerShell script plus a folder. Nothing listens on a port. Uninstall = delete a scheduled task.
-- **A closed loop, not just forwarding.** Rework (max 2 rounds), objections with evidence, file-targeted incremental patches (`-ForFile`), shared-file optimistic locking (`-BaseFiles`), mid-run steering (`steer`), failure queue auto-pause, timeout salvage (`partial`), and full chain tracing of who asked whom for what.
-- **Built to run for months.** A daemon with a heartbeat, a 5-minute watchdog, a `doctor` self-check (with config validation and sanitized `-Bundle` zip export), proxy-free native cost/cache/429 accounting, and a session ledger with automatic handover.
+- **A closed loop, not just forwarding.** Rework (max 2 rounds), objections with evidence, file-targeted incremental patches (`-ForFile`), shared-file optimistic locking (`-BaseFiles`), mid-run steering (`steer`), failure queue auto-pause, timeout salvage (`partial`), and full chain tracing of who asked whom for what. Since v2.10: an opencode fourth seat, task-project pools (`pools.work.roots` with any concrete project folder as `-Cwd`, on-demand dispatch) and a default-deny permission lock for opencode.
+- **Built to run for months.** A daemon with a heartbeat, a 5-minute watchdog, a `doctor` self-check (with config validation and sanitized `-Bundle` zip export), proxy-free native cost/cache/429 accounting, a session ledger with automatic handover, and daemon config hot reload (edits to `bus.config.json` take effect live; invalid config keeps the previous settings).
 
 ## 30-second quickstart
 
@@ -33,8 +33,7 @@ cd agent-bus
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The installer detects which agents you have, asks for two directories, writes
-`%USERPROFILE%\.agent-bus\bus.config.json`, registers the watchdog task, and runs `doctor`.
+The installer detects which agents you have, confirms the project root (default per-seat halls are created automatically), writes `%USERPROFILE%\.agent-bus\bus.config.json`, registers the watchdog task, and runs `doctor`.
 
 Then send your first task:
 
@@ -53,13 +52,15 @@ $bus = "$env:USERPROFILE\.agent-bus\bin\agentmsg.ps1"
 & $bus result -Id msg-20261215-101500-abcd
 ```
 
+> `-Cwd` and `-Pool`: the general-task pool accepts only each seat's hall directory itself (`pools.general.dirs` in `bus.config.json`); for real work use the task-project pool (a concrete project folder under `pools.work.roots`; the root itself, halls, hall subdirectories and ancestors containing a hall are rejected). See [docs/en/CONFIG.md](docs/en/CONFIG.md).
+
 ## Commands you will actually use
 
 | Command | What it does |
 |---|---|
 | `send` | Deliver a task (`-Action task/rework/objection/followup/amend`, `-BaseFiles`, `-ForFile`, `-MemoryFile`) |
 | `result` / `wait` / `watch` | Read the reply (`-VerifyFiles` / `-Brief`), block until it lands, or watch live running progress & stall diagnostics |
-| `steer` | Inject mid-run guidance into a running Codex turn (or `-FallbackAmend` to queue a patch for Claude/DSH) |
+| `steer` | Inject mid-run guidance into a running Codex turn (or `-FallbackAmend` to queue a patch for Claude/DSH/opencode) |
 | `queue` | Inspect, pause, resume (`-Discard`), or recall queued messages per session |
 | `status` | Queue depth, daemon health, recent messages (`-Brief`) |
 | `trace` | Full call tree (`-Id <msg>`) or file provenance lookup (`-File <path>`) with native log paths |
@@ -70,7 +71,7 @@ $bus = "$env:USERPROFILE\.agent-bus\bin\agentmsg.ps1"
 ## Requirements
 
 - **Windows 10 / 11**, PowerShell 5.1 or PowerShell 7
-- At least one of: **Claude Code** CLI, **Codex** CLI (+ Python 3), or **DSH** desktop (needs the companion plugin `dsh-external-dispatch`)
+- At least one of: **Claude Code** CLI, **Codex** CLI (+ Python 3), **DSH** desktop (needs the companion plugin `dsh-external-dispatch`), or **opencode** (desktop app with `opencode-cli`, or a CLI on PATH)
 - Nothing else. No Node, no Docker, no database.
 
 ## DSH integration (optional)
@@ -95,10 +96,10 @@ The bus writes tasks to `%USERPROFILE%\.dsh\dispatch\inbox`; the plugin opens a 
 ## Layout
 
 ```
-engine/        the bus: daemon, delivery, runners, watchdog (12 files, ~250 KB)
+engine/        the bus: daemon, delivery, runners (incl. opencode), watchdog (13 files, ~530 KB)
 docs/          QUICKSTART · PROTOCOL · CONFIG · TROUBLESHOOTING
 install.ps1    installer / upgrader / uninstaller
-presets/       minimal configs for claude-only, claude+codex, all three
+presets/       minimal configs for claude-only, claude+codex, three seats (DSH/Claude/Codex), all four (incl. opencode)
 skills/        a skill file that teaches an agent to use the bus
 ```
 

@@ -1,12 +1,12 @@
-# AGENT-BUS v2.9.1 Protocol Specification
+# AGENT-BUS v2.10.2 Protocol Specification
 
-> AGENT-BUS is a multi-agent message bus that runs locally on Windows. Three parties — DSH, Claude Code and Codex — use the single entry point `agentmsg.ps1` to dispatch tasks to each other, send work back for rework, raise objections, steer running turns, add requirements and query results; the bus dispatches serially per session and keeps full-chain tracing and receipts.
+> AGENT-BUS is a multi-agent message bus that runs locally on Windows. Seats such as DSH, Claude Code, Codex and opencode (the list is configured via `agents`) use the single entry point `agentmsg.ps1` to dispatch tasks to each other, send work back for rework, raise objections, steer running turns, add requirements and query results; the bus dispatches serially per session and keeps full-chain tracing and receipts.
 >
-> This document describes the public protocol of v2.9.1. If this document disagrees with what the engine in the release package actually validates, the engine's validation prevails.
+> This document describes the public protocol of v2.10.2. If this document disagrees with what the engine in the release package actually validates, the engine's validation prevails.
 
 ## 1. Basic Model
 
-- **Single entry point**: all three parties call only `agentmsg.ps1`. Do not read or write the bus's queue, state or ledger directories directly, or you will break deduplication, sessions and tracing.
+- **Single entry point**: all seats call only `agentmsg.ps1`. Do not read or write the bus's queue, state or ledger directories directly, or you will break deduplication, sessions and tracing.
 - **Message flow**: the sender calls `send` → the message enters the pending-dispatch queue → the resident daemon dispatches serially per session → the target agent executes → the result is written to the outbox and the ledger. The sender retrieves the result with `wait` / `result`.
 - **One message, one ID**: `msgId` looks like `msg-YYYYMMDD-HHmmss-xxxxxx`; `root` identifies the whole task chain, and `parent` points to the immediate predecessor. The first message has no `parent`.
 - **Status**: a message moves from the queue (`queued`) into running (`running`), and ends as `done`, `partial` or `error`; merged patches have an additional terminal state, `merged` (see §9), and messages recalled while queued end as `recalled`.
@@ -231,10 +231,31 @@ Companion commands: `status` shows the heartbeat and queues; `wait -Id` / `resul
 
 ## 14. Collaboration Conventions
 
-- The three parties are peers under this protocol. The lead agent is the interface the human owner is currently talking to directly, and is responsible for breaking tasks down, keeping task briefs complete, closing out the artifacts and reporting back; it is not the superior of the other agents and has no veto over the human owner.
+- All seats are peers under this protocol (the seat list comes from `agents` in the config). The lead agent is the interface the human owner is currently talking to directly, and is responsible for breaking tasks down, keeping task briefs complete, closing out the artifacts and reporting back; it is not the superior of the other agents and has no veto over the human owner.
 - **Every order must be reviewed**: before starting, review the goal, the interpretation and the path; if there is a factual conflict or a better path, raise it first with `objection`.
 - **Every objection must be answered**: the dispatcher must respond to an objection — accept it, or explain why it is not accepted; silence is not allowed.
 - **Tiered fallback**: local mistakes are corrected directly by the dispatcher with a one-line notice; structural mistakes are sent back with `rework` plus evidence; differences of judgement are settled by the dispatcher's ruling.
 - **Waiting has a mechanism**: a file landing on disk is completion, and acceptance looks at files rather than at reply messages; on timeout, ask only about status and assign no blame, and the dispatcher must not spin idly.
 - **Quality is not authorization**: a review only supplies suggestions and evidence and creates no "pass / do not pass" gate; no agent may use a review or an objection to create a veto for itself; only the human owner can decide to stop, to proceed or to grant an exemption.
 - **Closing order**: look at the artifact files and `result` first, then `status`; if the artifact has landed on disk and is later than the dispatch time, the order can be closed — `running` / `queued` only mean the receipt is lagging.
+
+## 15. v2.10.x Additions: Fourth Seat, Task-Project Pool and Config Hot Reload
+
+### 15.1 Seats and the task-project pool
+
+- The seat list comes from `agents` in the config; supported values are `dsh` / `claude` / `codex` / `opencode`. Each seat has its own general-task hall `pools.general.dirs.<agent>`; `-Cwd` must be exactly that hall directory **itself** (for DSH, a registered workspace). A hall subdirectory can neither impersonate a project directory nor serve as a general-pool `-Cwd`.
+- Since v2.10.0, `pools.work` is the task-project pool: any **concrete project folder** under `pools.work.roots` (an array) can be `-Cwd`. The project root itself cannot be used, nor can a hall directory, a hall subdirectory, or an ancestor directory containing a hall. Legacy `pools.work.dir` is accepted as a single root; if both exist, `roots` wins; an explicit `roots: []` is a config error (loader and validator both reject it since v2.10.2).
+- Directories sent to DSH must be registered DSH workspaces in both pools. `Get-DshWorkspaces` derives workspaces from the workspace file and session cache, filters missing and temp directories, and caches in-process for 30 seconds; error messages no longer dump the full workspace list.
+
+### 15.2 The opencode seat
+
+- `engine/run-opencode.ps1` invokes `opencode-cli run --standalone --format json --model <model> [--session <id>] [--auto]`; the task body goes through stdin and events are NDJSON: `step_start` / `text` / `tool_use` / `step_finish` / `retry` / `error`.
+- **Read-only**: `OPENCODE_CONFIG` injects a temporary permissions ruleset starting with `{action:"*",resource:"*",effect:"deny"}` plus explicit `external_directory: deny`, then allows only `read / glob / grep / skill`; `--auto` is not passed.
+- **Write tasks**: `-WriteScope` is mandatory; `edit` is restricted by the write-scope path allowlist and is fail-closed (any out-of-scope item rejects the whole task); a single-file write scope allows both the exact path and `/*`. `shell` is allowed for commands, but files written via `shell` do not enter `touchedFiles` and the bus write-scope scan only covers inside `-WriteScope`; out-of-scope shell changes are invisible (at most `unverified` / `verified_scan`, same as Claude Bash). After a major opencode upgrade, re-verify the read-only tool list and write-scope allowlist.
+- The runner incrementally parses events and does a full `-Final` rescan of `stdout.log` (v2.10.1 fixes the cross-poll cursor off-by-one; since v2.10.2 the final rescan confirms a successful non-empty read before resetting state, otherwise it keeps polled state). Non-zero exit with reply text becomes `partial` / `failedPhase=exit`; only real rate-limit retries count toward `rateLimited`; `failedPhase=resume` is set only when nothing has started yet and the error explicitly says the session is missing.
+
+### 15.3 Config hot reload and validation
+
+- Since v2.10.1 the daemon watches `bus.config.json` every loop and hot-reloads it (including `agents`, both pools and derived `timeouts / session / queue / guard / memory / pricing`). A failed validation rolls back and keeps the previous config, logging a single line instead of spamming. Deleting a key falls back to the built-in default.
+- The `doctor` `config` node preflight-validates `bus.config.json`: empty `pools.work.roots`, invalid `agents`, missing `opencode.cli` paths, conflicting thresholds, stringified booleans and pool collisions produce errors or warnings.
+- Other v2.10.2 closures: the `stage-plan` / `board` "等 X" scan walks all matches and takes the first known seat name (so an earlier “等 JSON” no longer hides a later “等 codex”); the default fallback pool name is unified to `任务项目`; the dashboard falls back to `all` for unknown legacy hash filter values.

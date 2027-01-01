@@ -4,6 +4,29 @@
 
 格式：`版本 — 一句话结论`，下面列用户能感知的变化。
 
+## v2.10.2 — independent verification P2 closure
+
+- **`stage-plan` / `board` "等 X" scan**: now walks every match and takes the first name that is a configured seat (an earlier "等 JSON" no longer hides a later "等 codex").
+- **Config loader and validator aligned**: an explicit `pools.work.roots: []`, empty item or non-array now makes `Initialize-BusConfig` throw, matching `Test-BusConfig` instead of silently falling back to legacy `dir`; an explicit empty `pools.work.dir` also errors.
+- **Hall boundary and errors**: hall subdirectories are rejected cleanly in both pools (the work-pool error no longer tells you to switch to general only to be rejected there); task-project pool now also rejects any ancestor directory containing a seat hall.
+- **Defaults and dashboard filters**: built-in fallback pool name changed from the legacy name to `任务项目`; dashboard `readHash` normalizes unknown agent/status/pool values to `all` so old bookmarks do not produce a blank filter or empty board.
+- **opencode final rescan hardening**: `Read-TextShared` reports read success; `-Final` resets and rescans only after a successful non-empty read, otherwise it keeps polled state and logs a warning.
+
+## v2.10.1 — hardening after independent review
+
+- **NDJSON parsing fix**: polling cursor no longer wastes the trailing empty split slot; final parse resets state and rescans `stdout.log` from the start, eliminating dropped events across polls.
+- **opencode permissions**: temporary permissions ruleset starts with `{action:"*",resource:"*",effect:"deny"}` plus explicit `external_directory: deny`; read-only allows only `read/glob/grep/skill`; write tasks require `-WriteScope`, `edit` is fail-closed (single-file scopes allow exact path + `/*`); any out-of-scope item rejects the whole task before launch.
+- **resume safety**: removed bare `not found`; `failedPhase=resume` only when nothing started and the error explicitly says the session is missing; `deliver-one` trusts only that phase for opencode.
+- **DSH validation for both pools**: task-project pool now validates DSH workspaces too; `Get-DshWorkspaces` filters missing and temp directories, caches in-process for 30s and no longer dumps the full workspace list in errors.
+- **Task-project pool boundaries**: project root itself cannot be `-Cwd` in roots mode; hall directories and their subdirectories are blocked by prefix containment; config hot reload added to `bus-daemon` with transactional rollback on invalid config; config preflight adds `roots: []` error, blank `opencode.cli` no longer warns, roots+dir precedence is consistent.
+- **opencode runner edges**: non-zero exit with reply text becomes `partial/exit`; only real rate-limit retries count as `rateLimited`; fast non-zero empty-stdout exits skip the 12-second terminal wait; timeout kill flushes 200ms; temp config/prompt files always cleaned; `touchedFiles` accepts `file_path`; docs note `tool_use` is reported only after a tool finishes.
+
+## v2.10.0 — opencode fourth seat, task-project pool & on-demand dispatch
+
+- **opencode seat**: new `engine/run-opencode.ps1` runs `opencode-cli run --standalone --format json --model ... [--session ...] [--auto]`; task body via stdin, NDJSON events (`step_start` / `text` / `tool_use` / `step_finish` / `retry` / `error`), session resume, timeout partial salvage, token/cache/429 audit. Read-only and write-scope isolation is injected via `OPENCODE_CONFIG` without touching project directories. `deliver-one.ps1`, `lib.ps1`, `agentmsg.ps1`, `doctor` and installer detect `opencode` / `opencode.cli` / `opencode.model`.
+- **Task-project pool**: `pools.work` becomes `task-project pool` driven by `pools.work.roots` (array of project roots; concrete project folders under a root are valid `-Cwd`). Legacy `pools.work.dir` is still accepted as a single root. Seat halls live in `pools.general.dirs` and are exact-match targets for general tasks.
+- **On-demand dispatch**: work packages are the unit of planning; only seats actually needed are dispatched (no requirement to fill every seat). `dependsOn` can link work-package ids while remaining compatible with legacy seat-name dependencies.
+- **Docs and installer**: config example, presets (new `full-4-agents.json`), installer agent detection, bilingual docs and the public agent skill updated for the fourth seat and the two-pool model.
 ## v2.9.1 — 收口 `-ForFile` 写域回显与硬口径记忆自动继承
 
 相对 v2.9.0，用户能感知的变化：

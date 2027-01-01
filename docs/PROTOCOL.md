@@ -1,12 +1,12 @@
-# AGENT-BUS v2.9.1 协议说明
+# AGENT-BUS v2.10.2 协议说明
 
-> AGENT-BUS 是 Windows 本机的多 Agent 消息总线。DSH、Claude Code、Codex 三方通过统一入口 `agentmsg.ps1` 互派任务、打回返工、提出异议、运行中引导、补充要求和查询结果；总线按会话串行分派，并留存全链路溯源与回执。
+> AGENT-BUS 是 Windows 本机的多 Agent 消息总线。DSH、Claude Code、Codex、opencode 等席位通过统一入口 `agentmsg.ps1` 互派任务、打回返工、提出异议、运行中引导、补充要求和查询结果；席位名单以配置为准。总线按会话串行分派，并留存全链路溯源与回执。
 >
-> 本文描述 v2.9.1 的对外协议。若本文与发布包引擎的实际校验不一致，以引擎的校验结果为准。
+> 本文描述 v2.10.2 的对外协议。若本文与发布包引擎的实际校验不一致，以引擎的校验结果为准。
 
 ## 1. 基本模型
 
-- **唯一入口**：三方都只调用 `agentmsg.ps1`。不要直接读写总线的队列、状态或账本目录，否则会破坏去重、会话与溯源。
+- **唯一入口**：所有席位都只调用 `agentmsg.ps1`。不要直接读写总线的队列、状态或账本目录，否则会破坏去重、会话与溯源。
 - **消息流**：发送方 `send` → 消息进入待派队列 → 常驻守护进程按会话串行分派 → 目标 Agent 执行 → 结果写入 outbox 与账本。发送方用 `wait` / `result` 取结果。
 - **一条消息一个编号**：`msgId` 形如 `msg-YYYYMMDD-HHmmss-xxxxxx`；`root` 标识整条任务链，`parent` 指向直接上文。首条消息没有 `parent`。
 - **状态**：消息从排队（`queued`）进入运行（`running`），最终为 `done`、`partial` 或 `error`；被合并的补丁另有 `merged` 终态（见 §9），在排队中撤回的消息记为 `recalled`。
@@ -221,7 +221,7 @@ agentmsg.ps1 send -From claude -To codex -Cwd C:\work\codex -Pool "<池名>" -Ta
 |---|---|
 | `agentmsg.ps1 trace -Id <msgId或rootId> \| -File "<产物路径>"` | 查看整棵调用链（收发方、动作、状态、原生日志路径、改动文件、合并关系），或按产物文件反查历次产出归属、原任务记忆来源与当前磁盘哈希是否已变 |
 | `agentmsg.ps1 audit -Days 7 -OutDir <目录>` | 生成最近 N 天的协作审计摘要（Markdown）：消息表、缓存命中率、按 `TaskTag` 成本与缓存分摊、`task` vs `amend` 缓存对照、429 限流明细、会话健康、失败单与越界写（Codex 原生无美元金额不伪造，可选配置 `pricing` 另算 `estimatedCostUsd`） |
-| `agentmsg.ps1 doctor [-Bundle] [-OutDir <目录>]` | 全链路体检：守护进程与自启、三方执行通道、`bus.config.json` 合法性预检、暂停队列、会话健康、失败队列、核心状态完整性；加 `-Bundle` 一键导出剔除正文与凭据的去敏诊断 zip |
+| `agentmsg.ps1 doctor [-Bundle] [-OutDir <目录>]` | 全链路体检：守护进程与自启、各席位执行通道、`bus.config.json` 合法性预检、暂停队列、会话健康、失败队列、核心状态完整性；加 `-Bundle` 一键导出剔除正文与凭据的去敏诊断 zip |
 | `agentmsg.ps1 watch -Id <msgId> [-Brief]` | 运行中实时快照：会话、阶段、最近活动、停滞四态诊断、引导计数、已落盘产物、阶段交卷状态；`result -Id <msgId> -Brief` 与 `status -Brief` 给一行白话摘要 |
 | `agentmsg.ps1 steer` / `queue` | 运行中向 Codex 注入中途引导（其他端可 `-FallbackAmend`）；查看、暂停、放行（`-Discard`）或撤回同会话排队消息 |
 
@@ -229,10 +229,31 @@ agentmsg.ps1 send -From claude -To codex -Cwd C:\work\codex -Pool "<池名>" -Ta
 
 ## 14. 协作约定
 
-- 三方在协议上平级。主导 Agent 是人类负责人当前直接对接的接口人，负责拆任务、保证任务书完整、收口产物并汇报；它不是其他 Agent 的上级，也没有对人类负责人的否决权。
+- 各席位在协议上平级（席位名单以配置的 `agents` 为准）。主导 Agent 是人类负责人当前直接对接的接口人，负责拆任务、保证任务书完整、收口产物并汇报；它不是其他 Agent 的上级，也没有对人类负责人的否决权。
 - **接单必审**：开工前审目标、口径与路径；有事实冲突或更优路径，先用 `objection` 提出。
 - **异议必回**：派发方收到异议必须回应，采纳或说明不采纳的理由，不许沉默。
 - **分级兜底**：局部错由派发方直接改并一句话回告；结构性错用 `rework` 带证据打回；判断分歧由派发方定口径。
 - **等待有机制**：文件落盘即完成，验收看文件不看回信；超时只问状态、不追责，派发方不空转。
 - **质量不是授权**：复核只提供建议与证据，不创设“放行 / 不放行”的门；任何 Agent 都不能用复核或异议给自己创设否决权；只有人类负责人能决定停、走或豁免。
 - **收口顺序**：先看产物文件与 `result`，再看 `status`；产物落盘且晚于派单时间即可收口，`running` / `queued` 只表示回执滞后。
+
+## 15. v2.10.x 新增：第四席位、任务项目池与配置热重载
+
+### 15.1 席位与任务项目池
+
+- 席位名单以配置的 `agents` 为准，默认可选 `dsh` / `claude` / `codex` / `opencode`。每个席位在通用任务池有自己的门厅目录 `pools.general.dirs.<agent>`；`-Cwd` 必须精确等于自己的门厅目录**本身**（DSH 为已登记工作区）；门厅子目录既不能冒充项目目录，也不能作为通用任务池 `-Cwd`。
+- `pools.work` 自 v2.10.0 起为任务项目池：`pools.work.roots`（数组）下任意**具体项目文件夹**可作 `-Cwd`；项目根本身不能直接用，不能是门厅目录、门厅子目录或包含门厅的祖先目录。旧 `pools.work.dir` 作为单根兼容；两者并存时以 `roots` 为准；显式 `roots: []` 是配置错误（v2.10.2 起加载器与校验器一致直接报错）。
+- 发给 DSH 的目录两池都必须在 DSH 已登记工作区里；`Get-DshWorkspaces` 从工作区文件与会话缓存反推，过滤已不存在目录与临时目录并做 30 秒进程内缓存，报错不回显全量工作区清单。
+
+### 15.2 opencode 席位
+
+- 执行器 `engine/run-opencode.ps1` 调用 `opencode-cli run --standalone --format json --model <model> [--session <id>] [--auto]`；任务正文走 stdin，事件为 NDJSON：`step_start` / `text` / `tool_use` / `step_finish` / `retry` / `error`。
+- **只读**：用 `OPENCODE_CONFIG` 注入临时权限表，首条 `{action:"*",resource:"*",effect:"deny"}` 默认拒绝 + 显式 `external_directory: deny`，仅白名单放行 `read / glob / grep / skill`；不加 `--auto`。
+- **写任务**：必须 `-WriteScope`；`edit` 按写域路径白名单硬限制且 fail-closed（任一项越界整单拒）；单文件写域同时放行精确路径与 `/*`。`shell` 放行以支持命令执行，但 `shell` 写文件不进 `touchedFiles`，总线写域扫描只覆盖 `-WriteScope` 内部，写域外 shell 改动不可见（最多记 `unverified` / `verified_scan`，与 Claude Bash 同级）。opencode 大版本升级后需复测只读工具表与写域白名单。
+- 执行器增量解析事件 + `-Final` 全量重扫 `stdout.log`（v2.10.1 修复跨轮询游标丢事件；v2.10.2 起终态重扫先确认读取成功且非空再清空状态，读取失败保留轮询已收集状态）；非零退出但有正文记 `partial` / `failedPhase=exit`；仅真实 429/限流 retry 计入 `rateLimited`；`resume` 失效仅在“未开工且明确会话不存在”时才记 `failedPhase=resume`。
+
+### 15.3 配置热重载与校验
+
+- v2.10.1 起守护进程每轮检查 `bus.config.json` 变更并自动热重载（含 `agents`、两池、`timeouts / session / queue / guard / memory / pricing` 派生配置）；校验失败会回滚并保留旧配置，日志只记一条不刷屏。删掉某个配置键会回到内置默认。
+- `doctor` 的 `config` 节点做合法性预检：`pools.work.roots=[]`、`agents` 非法、`opencode.cli` 路径不存在、阈值冲突、字符串布尔、两池撞目录等会报错或警告。
+- v2.10.2 其他收口：`stage-plan` / `board` 的「等 X」扫描遍历全部匹配并取第一个真实席位名（混合文本先出现“等 JSON”也不会漏掉后文“等 codex”）；默认池名回退统一为 `任务项目`；看板对未知旧 hash 筛选值统一回落 `all`。
