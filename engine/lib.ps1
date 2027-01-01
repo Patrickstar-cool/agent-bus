@@ -4,7 +4,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-$script:BusVersion    = '2.10.2'
+$script:BusVersion    = '2.10.3'
 $script:KnownAgents   = @('dsh', 'claude', 'codex', 'opencode')
 $script:BinDir        = $PSScriptRoot
 $script:AgentMsgPath  = Join-Path $PSScriptRoot 'agentmsg.ps1'
@@ -47,6 +47,50 @@ function Get-BusCfgValue {
   return $cur
 }
 
+# v2.10.3（P2-2）：配置类型严格判断——加载器（Initialize-BusConfig）与校验器（Test-BusConfig）共用。
+function Test-BusJsonObject {
+  param($Value)
+  if ($null -eq $Value) { return $false }
+  if ($Value -is [string] -or $Value -is [System.Array] -or $Value -is [ValueType]) { return $false }
+  return ($Value -is [System.Management.Automation.PSCustomObject])
+}
+
+# v2.10.3（P2-1 / P2-2）：pools.work.roots 必须是 JSON 字符串数组；拒绝对象/数字/布尔/嵌套数组/空数组/空项。
+# 加载器与校验器共用本函数，保证“新进程能加载”和“doctor/热重载接受”永远是同一口径。
+function Test-BusWorkRootsDeclaration {
+  param($Value)
+  $errors = New-Object System.Collections.Generic.List[string]
+  $roots = @()
+  if ($null -eq $Value -or ($Value -isnot [System.Array])) {
+    $errors.Add('pools.work.roots 必须是路径字符串数组（例如 ["D:\\"]）')
+    return [pscustomobject]@{ Ok = $false; Roots = @(); Errors = @($errors.ToArray()) }
+  }
+  $items = @($Value)
+  if ($items.Count -eq 0) {
+    $errors.Add('pools.work.roots 不能为空数组；至少写一个项目根目录（例如 ["D:\\"]）')
+    return [pscustomobject]@{ Ok = $false; Roots = @(); Errors = @($errors.ToArray()) }
+  }
+  $idx = 0
+  foreach ($item in $items) {
+    $idx++
+    if ($item -isnot [string]) {
+      $typeName = if ($null -eq $item) { 'null' } else { $item.GetType().Name }
+      $errors.Add(("pools.work.roots 第 {0} 项必须是路径字符串（当前类型：{1}）" -f $idx, $typeName))
+      continue
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$item)) {
+      $errors.Add(("pools.work.roots 第 {0} 项为空" -f $idx))
+      continue
+    }
+    $n = Normalize-BusPath ([string]$item)
+    if ((-not [string]::IsNullOrWhiteSpace($n)) -and ($roots -notcontains $n)) { $roots += $n }
+  }
+  if ($errors.Count -eq 0 -and $roots.Count -eq 0) {
+    $errors.Add('pools.work.roots 至少包含一个有效路径')
+  }
+  return [pscustomobject]@{ Ok = ($errors.Count -eq 0); Roots = @($roots); Errors = @($errors.ToArray()) }
+}
+
 # ---------- 路径与规范化 ----------
 function Join-Bus {
   param([Parameter(Mandatory = $true)][string]$Rel)
@@ -73,6 +117,9 @@ function Normalize-BusPath {
 function Initialize-BusConfig {
   $cfg = Read-BusConfigFile $script:BusConfigFile
   $script:BusConfig = $cfg
+  if ($cfg -and (-not (Test-BusJsonObject $cfg))) {
+    throw '配置错误：bus.config.json 顶层必须是 JSON 对象'
+  }
   $known = @($script:KnownAgents)
   $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
   $defaultRoot = Join-Path $userHome 'agent-bus'
@@ -90,15 +137,29 @@ function Initialize-BusConfig {
 
   # v2.10.0：原工作任务池改为「任务项目池」——支持多个项目根（pools.work.roots 数组），
   # 项目目录可以是任意根之下的子目录（目录本身就是项目）；仍兼容旧配置的单值 pools.work.dir（视为单根）。
-  # v2.10.2（P2-2）：显式 roots 键必须是非空数组，与 Test-BusConfig 同口径（空数组/空项直接抛错，绝不静默回退 dir）。
+  # v2.10.3（P2-1 / P2-2）：显式 roots 必须是严格 JSON 字符串数组，且与 Test-BusConfig 共用判断逻辑；
+  # pools / pools.work / pools.general / pools.general.dirs 写成非对象也一律拒绝（不再静默回退默认）。
   $workRoots = @()
   $rootsMode = $false
   $workCfgObj = $null
   if ($cfg) {
     $poolsPropCfg = $cfg.PSObject.Properties['pools']
-    if ($poolsPropCfg -and $poolsPropCfg.Value) {
-      $workPropCfg = $poolsPropCfg.Value.PSObject.Properties['work']
-      if ($workPropCfg -and $workPropCfg.Value) { $workCfgObj = $workPropCfg.Value }
+    if ($poolsPropCfg) {
+      if (-not (Test-BusJsonObject $poolsPropCfg.Value)) { throw '配置错误：pools 必须是 JSON 对象' }
+      $poolsObjCfg = $poolsPropCfg.Value
+      $workPropCfg = $poolsObjCfg.PSObject.Properties['work']
+      if ($workPropCfg) {
+        if (-not (Test-BusJsonObject $workPropCfg.Value)) { throw '配置错误：pools.work 必须是 JSON 对象' }
+        $workCfgObj = $workPropCfg.Value
+      }
+      $generalPropCfg = $poolsObjCfg.PSObject.Properties['general']
+      if ($generalPropCfg) {
+        if (-not (Test-BusJsonObject $generalPropCfg.Value)) { throw '配置错误：pools.general 必须是 JSON 对象' }
+        $dirsPropCfg = $generalPropCfg.Value.PSObject.Properties['dirs']
+        if ($dirsPropCfg -and (-not (Test-BusJsonObject $dirsPropCfg.Value))) {
+          throw '配置错误：pools.general.dirs 必须是 JSON 对象'
+        }
+      }
     }
   }
   $rootsExplicit = $false
@@ -106,22 +167,12 @@ function Initialize-BusConfig {
     $rootsPropCfg = $workCfgObj.PSObject.Properties['roots']
     if ($rootsPropCfg) {
       $rootsExplicit = $true
-      $rootsRaw = $rootsPropCfg.Value
-      if ($null -eq $rootsRaw -or ($rootsRaw -is [string]) -or ($rootsRaw -is [ValueType])) {
-        throw '配置错误：pools.work.roots 必须是路径字符串数组（例如 ["D:\\"]）'
+      $rootsCheckCfg = Test-BusWorkRootsDeclaration $rootsPropCfg.Value
+      if (-not $rootsCheckCfg.Ok) {
+        throw ('配置错误：' + (@($rootsCheckCfg.Errors) -join '；'))
       }
-      $riCfg = 0
-      foreach ($r in @($rootsRaw)) {
-        $riCfg++
-        $rs = [string]$r
-        if ([string]::IsNullOrWhiteSpace($rs)) { throw ("配置错误：pools.work.roots 第 {0} 项为空" -f $riCfg) }
-        $n = Normalize-BusPath $rs
-        if ((-not [string]::IsNullOrWhiteSpace($n)) -and ($workRoots -notcontains $n)) { $workRoots += $n }
-      }
-      if ($workRoots.Count -eq 0) {
-        throw '配置错误：pools.work.roots 不能为空数组；至少写一个项目根目录（例如 ["D:\\"]）'
-      }
-      # v2.10.1：显式 roots 即为“根白名单模式”（此时禁用项目根本身作 -Cwd；同时忽略旧 dir 键）
+      $workRoots = @($rootsCheckCfg.Roots)
+      # v2.10.1：显式 roots 即为“根白名单模式”（此时禁用项目根本身作 -Cwd；同时忽略旧 dir 键，包括空串）
       $rootsMode = $true
     }
   }
@@ -1319,91 +1370,101 @@ function Test-BusConfig {
     }
   }
 
-  # pools
+  # pools（v2.10.3 P2-2：非对象显式报 error，不再静默回退默认；与 Initialize-BusConfig 同口径）
   $poolsProp = $cfg.PSObject.Properties['pools']
-  if ($poolsProp -and $poolsProp.Value) {
-    $pools = $poolsProp.Value
-    & $checkAllowed $pools 'pools' @('work', 'general')
-    $wName = '任务项目'; $gName = '通用任务'; $wRootNorms = @()
-    $workObj = if ($pools.PSObject.Properties['work']) { $pools.work } else { $null }
-    if ($workObj) {
-      & $checkAllowed $workObj 'pools.work' @('name', 'dir', 'roots')
-      if ($workObj.PSObject.Properties['name']) {
-        $wName = [string]$workObj.name
-        if ([string]::IsNullOrWhiteSpace($wName)) { $errors.Add('bus.config.json 的 pools.work.name 不能为空') }
-      }
-      $rootsDeclared = $false
-      $rootsProp = $workObj.PSObject.Properties['roots']
-      if ($rootsProp) {
-        $rv = $rootsProp.Value
-        if ($null -eq $rv -or ($rv -is [string]) -or ($rv -is [ValueType])) {
-          $errors.Add('bus.config.json 的 pools.work.roots 必须是路径字符串数组（例如 ["D:\\"]）')
-        } elseif (@($rv).Count -eq 0) {
-          # v2.10.1（P2）：roots 显式写成空数组属于配置错误（不能静默回退默认目录）
-          $errors.Add('bus.config.json 的 pools.work.roots 不能为空数组；至少写一个项目根目录（例如 ["D:\\"]）')
+  if ($poolsProp) {
+    if (-not (Test-BusJsonObject $poolsProp.Value)) {
+      $errors.Add('bus.config.json 的 pools 必须是 JSON 对象')
+    } else {
+      $pools = $poolsProp.Value
+      & $checkAllowed $pools 'pools' @('work', 'general')
+      $wName = '任务项目'; $gName = '通用任务'; $wRootNorms = @()
+      $workProp = $pools.PSObject.Properties['work']
+      if ($workProp) {
+        if (-not (Test-BusJsonObject $workProp.Value)) {
+          $errors.Add('bus.config.json 的 pools.work 必须是 JSON 对象')
         } else {
-          $ri = 0
-          foreach ($rr in @($rv)) {
-            $ri++
-            $rs = [string]$rr
-            if ([string]::IsNullOrWhiteSpace($rs)) { $errors.Add("bus.config.json 的 pools.work.roots 第 $ri 项为空"); continue }
-            $rn = Normalize-BusPath $rs
-            if ($wRootNorms -notcontains $rn) { $wRootNorms += $rn }
-            if (-not (Test-Path -LiteralPath $rn -PathType Container)) {
-              $warnings.Add(("bus.config.json 的 pools.work.roots 目录不存在：{0}" -f $rn))
+          $workObj = $workProp.Value
+          & $checkAllowed $workObj 'pools.work' @('name', 'dir', 'roots')
+          if ($workObj.PSObject.Properties['name']) {
+            $wName = [string]$workObj.name
+            if ([string]::IsNullOrWhiteSpace($wName)) { $errors.Add('bus.config.json 的 pools.work.name 不能为空') }
+          }
+          $rootsDeclared = $false
+          $rootsProp = $workObj.PSObject.Properties['roots']
+          if ($rootsProp) {
+            $rootsCheck = Test-BusWorkRootsDeclaration $rootsProp.Value
+            if (-not $rootsCheck.Ok) {
+              foreach ($re in @($rootsCheck.Errors)) { $errors.Add(('bus.config.json 的 ' + $re)) }
+            } else {
+              $rootsDeclared = $true
+              $wRootNorms = @($rootsCheck.Roots)
+              foreach ($rn in @($wRootNorms)) {
+                if (-not (Test-Path -LiteralPath $rn -PathType Container)) {
+                  $warnings.Add(("bus.config.json 的 pools.work.roots 目录不存在：{0}" -f $rn))
+                }
+              }
             }
           }
-          if ($wRootNorms.Count -gt 0) { $rootsDeclared = $true }
-        }
-      }
-      if ($workObj.PSObject.Properties['dir']) {
-        $wd = [string]$workObj.dir
-        if ([string]::IsNullOrWhiteSpace($wd)) {
-          $errors.Add('bus.config.json 的 pools.work.dir 不能为空')
-        } else {
-          $wDirNorm = Normalize-BusPath $wd
-          if ($rootsDeclared) {
-            # v2.10.1：与 Initialize-BusConfig 对齐——roots 非空时以 roots 为准，dir 被忽略
-            $warnings.Add('bus.config.json 同时配置了 pools.work.roots 与 pools.work.dir，以 roots 为准（dir 将被忽略）')
-          } else {
-            if ($wRootNorms -notcontains $wDirNorm) { $wRootNorms += $wDirNorm }
-            if (-not (Test-Path -LiteralPath $wDirNorm -PathType Container)) {
-              $warnings.Add(("bus.config.json 的 pools.work.dir 目录不存在：{0}" -f $wDirNorm))
+          if ($workObj.PSObject.Properties['dir']) {
+            if ($rootsDeclared) {
+              # v2.10.3（P2-1）：roots 有效时以 roots 为准，dir（包括空串）一律忽略，与 Initialize-BusConfig 同口径
+              $warnings.Add('bus.config.json 同时配置了 pools.work.roots 与 pools.work.dir，以 roots 为准（dir 将被忽略）')
+            } else {
+              $wd = [string]$workObj.dir
+              if ([string]::IsNullOrWhiteSpace($wd)) {
+                $errors.Add('bus.config.json 的 pools.work.dir 不能为空')
+              } else {
+                $wDirNorm = Normalize-BusPath $wd
+                if ($wRootNorms -notcontains $wDirNorm) { $wRootNorms += $wDirNorm }
+                if (-not (Test-Path -LiteralPath $wDirNorm -PathType Container)) {
+                  $warnings.Add(("bus.config.json 的 pools.work.dir 目录不存在：{0}" -f $wDirNorm))
+                }
+              }
             }
           }
         }
       }
-    }
-    $genObj = if ($pools.PSObject.Properties['general']) { $pools.general } else { $null }
-    if ($genObj) {
-      & $checkAllowed $genObj 'pools.general' @('name', 'dirs')
-      if ($genObj.PSObject.Properties['name']) {
-        $gName = [string]$genObj.name
-        if ([string]::IsNullOrWhiteSpace($gName)) { $errors.Add('bus.config.json 的 pools.general.name 不能为空') }
-      }
-      $gDirs = if ($genObj.PSObject.Properties['dirs']) { $genObj.dirs } else { $null }
-      if ($gDirs) {
-        & $checkAllowed $gDirs 'pools.general.dirs' $knownAgents
-        foreach ($ka in $knownAgents) {
-          $dp = $gDirs.PSObject.Properties[$ka]
-          if (-not $dp) { continue }
-          $gd = [string]$dp.Value
-          if ([string]::IsNullOrWhiteSpace($gd)) {
-            if ($enabledAgents -contains $ka) { $warnings.Add(("bus.config.json 的 pools.general.dirs.{0} 为空，将回退默认目录" -f $ka)) }
-            continue
+      $genProp = $pools.PSObject.Properties['general']
+      if ($genProp) {
+        if (-not (Test-BusJsonObject $genProp.Value)) {
+          $errors.Add('bus.config.json 的 pools.general 必须是 JSON 对象')
+        } else {
+          $genObj = $genProp.Value
+          & $checkAllowed $genObj 'pools.general' @('name', 'dirs')
+          if ($genObj.PSObject.Properties['name']) {
+            $gName = [string]$genObj.name
+            if ([string]::IsNullOrWhiteSpace($gName)) { $errors.Add('bus.config.json 的 pools.general.name 不能为空') }
           }
-          $gdNorm = Normalize-BusPath $gd
-          if ($wRootNorms -contains $gdNorm) {
-            $errors.Add(("bus.config.json 的 pools.general.dirs.{0} 与项目根（pools.work.roots / dir）指向同一目录（{1}），会破坏两池隔离" -f $ka, $gdNorm))
-          }
-          if (($enabledAgents -contains $ka) -and (-not (Test-Path -LiteralPath $gdNorm -PathType Container))) {
-            $warnings.Add(("bus.config.json 的 pools.general.dirs.{0} 目录不存在：{1}" -f $ka, $gdNorm))
+          $gDirs = if ($genObj.PSObject.Properties['dirs']) { $genObj.dirs } else { $null }
+          if ($null -ne $gDirs) {
+            if (-not (Test-BusJsonObject $gDirs)) {
+              $errors.Add('bus.config.json 的 pools.general.dirs 必须是 JSON 对象')
+            } else {
+              & $checkAllowed $gDirs 'pools.general.dirs' $knownAgents
+              foreach ($ka in $knownAgents) {
+                $dp = $gDirs.PSObject.Properties[$ka]
+                if (-not $dp) { continue }
+                $gd = [string]$dp.Value
+                if ([string]::IsNullOrWhiteSpace($gd)) {
+                  if ($enabledAgents -contains $ka) { $warnings.Add(("bus.config.json 的 pools.general.dirs.{0} 为空，将回退默认目录" -f $ka)) }
+                  continue
+                }
+                $gdNorm = Normalize-BusPath $gd
+                if ($wRootNorms -contains $gdNorm) {
+                  $errors.Add(("bus.config.json 的 pools.general.dirs.{0} 与项目根（pools.work.roots / dir）指向同一目录（{1}），会破坏两池隔离" -f $ka, $gdNorm))
+                }
+                if (($enabledAgents -contains $ka) -and (-not (Test-Path -LiteralPath $gdNorm -PathType Container))) {
+                  $warnings.Add(("bus.config.json 的 pools.general.dirs.{0} 目录不存在：{1}" -f $ka, $gdNorm))
+                }
+              }
+            }
           }
         }
       }
-    }
-    if ((-not [string]::IsNullOrWhiteSpace($wName)) -and ($wName -eq $gName)) {
-      $errors.Add(("bus.config.json 的 pools.work.name 与 pools.general.name 不能相同（均为 '{0}'）" -f $wName))
+      if ((-not [string]::IsNullOrWhiteSpace($wName)) -and ($wName -eq $gName)) {
+        $errors.Add(("bus.config.json 的 pools.work.name 与 pools.general.name 不能相同（均为 '{0}'）" -f $wName))
+      }
     }
   }
 
@@ -2576,7 +2637,7 @@ function Get-BodyDeclaredDir {
 }
 
 function Get-HallSubdirInfo {
-  # v2.10.2（P2-3）：识别“某席位门厅的子目录”。分类属通用池域，但准入只接受门厅目录本身。
+  # v2.10.2（P2-3）：识别“某席位门厅的子目录”。分类属通用池域；准入按池/席位判定（v2.10.3 起 DSH 已登记工作区例外）。
   param([string]$Path)
   $n = Normalize-BusPath $Path
   if ([string]::IsNullOrWhiteSpace($n)) { return $null }
@@ -2587,6 +2648,15 @@ function Get-HallSubdirInfo {
     }
   }
   return $null
+}
+
+function Get-HallSubdirRejectMessage {
+  # v2.10.3（P2-3）：项目池拒绝门厅子目录时的统一文案；DSH 通用池按已登记工作区判定，不能再说“通用池只接受门厅目录本身”。
+  param([string]$Seat, [string]$HallDir)
+  if ($Seat -eq 'dsh') {
+    return ("该目录位于 dsh 的通用任务门厅目录（{0}）之内；不能作为任务项目池 -Cwd（DSH 例外：通用任务池按 DSH 已登记工作区判定，已登记时请把池名写「{1}」），任务项目请改选项目文件夹" -f $HallDir, $script:GeneralPoolName)
+  }
+  return ("该目录位于 {0} 的通用任务门厅目录（{1}）之内；门厅子目录不能作为 -Cwd（通用任务池只接受门厅目录本身 {1}），请改用门厅目录本身或任务项目目录" -f $Seat, $HallDir)
 }
 
 function Resolve-PoolName {
@@ -2684,10 +2754,13 @@ function Test-BusPoolTarget {
       $gdir = [string]$script:GeneralPoolDirs[$seat]
       if ([string]::IsNullOrWhiteSpace($gdir)) { continue }
       if ($t -ieq $gdir) {
+        if ($seat -eq 'dsh') {
+          return ("该目录是 dsh 的通用任务门厅目录，池名应写「{0}」（且目录须为 DSH 已登记工作区），当前写的是「{1}」" -f $script:GeneralPoolName, $Pool)
+        }
         return ("该目录是 {0} 的通用任务门厅目录，池名应写「{1}」，当前写的是「{2}」" -f $seat, $script:GeneralPoolName, $Pool)
       }
       if (Test-NormalizedPathWithinBase $t $gdir) {
-        return ("该目录位于 {0} 的通用任务门厅目录（{1}）之内；门厅子目录不能作为 -Cwd（通用任务池只接受门厅目录本身 {1}），请改用门厅目录本身或任务项目目录" -f $seat, $gdir)
+        return (Get-HallSubdirRejectMessage -Seat $seat -HallDir $gdir)
       }
       if (Test-NormalizedPathWithinBase $gdir $t) {
         return ("该目录包含 {0} 的通用任务门厅目录（{1}），与通用任务池目录重叠，不能作为任务项目池 -Cwd；请改选更具体的项目文件夹" -f $seat, $gdir)
@@ -2731,6 +2804,51 @@ function Test-NormalizedPathWithinBase {
   if ($p -ieq $b) { return $true }
   $prefix = if ($b.EndsWith('\')) { $b } else { $b + '\' }
   return $p.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# v2.10.3（P2-4）：某 cwd 对目标席位有哪些合法池（直接用 Test-BusPoolTarget 逐一判定，保证“建议的首行”一定能通过 send）。
+function Get-BusLegalPoolNamesForCwd {
+  param([string]$Cwd, [string]$To)
+  $names = @()
+  foreach ($p in @($script:WorkPoolName, $script:GeneralPoolName)) {
+    if ($null -eq (Test-BusPoolTarget -Pool $p -Target $Cwd -To $To)) { $names += $p }
+  }
+  return @($names)
+}
+
+# v2.10.3（P2-4）：cwd 对目标席位没有任何合法池时的最具体拒绝原因（前置检测，避免输出会二次失败的“修正后的首行”）。
+function Get-BusCwdBlockMessage {
+  param([string]$Cwd, [string]$To)
+  $n = Normalize-BusPath $Cwd
+  if ($script:WorkPoolRootsMode) {
+    foreach ($root in @($script:WorkPoolRoots)) {
+      if ($n -ieq (Normalize-BusPath ([string]$root))) {
+        return ("任务项目池的 -Cwd 必须是项目根之下的具体项目文件夹，不能直接用项目根本身：{0}（请写它下面的项目目录）" -f $n)
+      }
+    }
+  }
+  $hallSub = Get-HallSubdirInfo $n
+  if ($hallSub) {
+    if ($To -eq 'dsh') {
+      return ("发给 DSH 的目录不在 DSH 已登记工作区里：{0}。请先在 DSH 中打开该目录登记为工作区后再派单" -f $n)
+    }
+    return (Get-HallSubdirRejectMessage -Seat $hallSub.Seat -HallDir $hallSub.HallDir)
+  }
+  foreach ($seat in @($script:GeneralPoolDirs.Keys)) {
+    $gdir = [string]$script:GeneralPoolDirs[$seat]
+    if ([string]::IsNullOrWhiteSpace($gdir)) { continue }
+    if ($n -ieq $gdir) {
+      $errHall = Test-BusPoolTarget -Pool $script:GeneralPoolName -Target $n -To $To
+      if ($errHall) { return $errHall }
+    }
+    if (($n -ine $gdir) -and (Test-NormalizedPathWithinBase $gdir $n)) {
+      return ("该目录包含 {0} 的通用任务门厅目录（{1}），与通用任务池目录重叠，不能作为任务项目池 -Cwd；请改选更具体的项目文件夹" -f $seat, $gdir)
+    }
+  }
+  if ($To -eq 'dsh' -and (-not (Test-DshWorkspace $n))) {
+    return ("发给 DSH 的目录不在 DSH 已登记工作区里：{0}。请先在 DSH 中打开该目录登记为工作区后再派单" -f $n)
+  }
+  return ("当前 -Cwd 不属于任一任务池合法目录：{0}（任务项目池需为项目根下的具体项目文件夹；通用任务池需为对应席位门厅目录本身，DSH 为已登记工作区）" -f $n)
 }
 
 # 写域统一解析：非空时必须至少有一个合法项，且任一项越界/非法即整单拒绝，绝不回落整个 cwd。
@@ -3684,12 +3802,14 @@ function Test-MsgGuard {
   }
   $decl = Get-BodyPoolDeclaration ([string]$Req.body)
   if (-not $decl.Ok) {
-    $hallSubInfo = Get-HallSubdirInfo $normCwd
-    if ($hallSubInfo) {
-      return ("该目录位于 {0} 的通用任务门厅目录（{1}）之内；门厅子目录不能作为 -Cwd（通用任务池只接受门厅目录本身 {1}），请改用门厅目录本身或任务项目目录" -f $hallSubInfo.Seat, $hallSubInfo.HallDir)
-    }
-    $poolHint = Resolve-PoolName $normCwd
     if ($decl.Error -match '缺少|格式非法') {
+      # v2.10.3（P2-3 / P2-4）：先按真实准入规则判断 cwd 是否有合法池；无合法池时前置报具体原因，绝不给出会二次失败的首行。
+      $legalPools = @(Get-BusLegalPoolNamesForCwd -Cwd $normCwd -To $to)
+      if ($legalPools.Count -eq 0) {
+        return (Get-BusCwdBlockMessage -Cwd $normCwd -To $to)
+      }
+      $poolHint = Resolve-PoolName $normCwd
+      if ($legalPools -notcontains $poolHint) { $poolHint = $legalPools[0] }
       return ($decl.Error + "。请在正文第一行写：【池】" + $poolHint + "｜目标目录 " + $normCwd)
     }
     return $decl.Error

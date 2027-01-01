@@ -52,7 +52,7 @@ $bus = "$env:USERPROFILE\.agent-bus\bin\agentmsg.ps1"
 & $bus result -Id msg-20261215-101500-abcd
 ```
 
-> `-Cwd` 与 `-Pool`：通用任务池只接受各席位门厅目录本身（见 `bus.config.json` 的 `pools.general.dirs`）；正式项目用任务项目池（`pools.work.roots` 下的具体项目文件夹，根本身/门厅/门厅子目录/含门厅的祖先目录都不行），详见 [CONFIG.md](docs/CONFIG.md)。
+> `-Cwd` 与 `-Pool`：通用任务池接受各席位门厅目录本身（见 `bus.config.json` 的 `pools.general.dirs`；DSH 例外：按已登记工作区判定，已登记的门厅子目录可走通用池，但任务项目池仍拒绝）；正式项目用任务项目池（`pools.work.roots` 下的具体项目文件夹，根本身/门厅/门厅子目录/含门厅的祖先目录都不行）。配置里 `pools.work.roots` 必须是字符串数组、池配置必须是对象。详见 [CONFIG.md](docs/CONFIG.md)。
 
 ## 常用命令
 

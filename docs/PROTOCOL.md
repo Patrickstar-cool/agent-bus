@@ -1,8 +1,8 @@
-# AGENT-BUS v2.10.2 协议说明
+# AGENT-BUS v2.10.3 协议说明
 
 > AGENT-BUS 是 Windows 本机的多 Agent 消息总线。DSH、Claude Code、Codex、opencode 等席位通过统一入口 `agentmsg.ps1` 互派任务、打回返工、提出异议、运行中引导、补充要求和查询结果；席位名单以配置为准。总线按会话串行分派，并留存全链路溯源与回执。
 >
-> 本文描述 v2.10.2 的对外协议。若本文与发布包引擎的实际校验不一致，以引擎的校验结果为准。
+> 本文描述 v2.10.3 的对外协议。若本文与发布包引擎的实际校验不一致，以引擎的校验结果为准。
 
 ## 1. 基本模型
 
@@ -169,7 +169,7 @@ agentmsg.ps1 progress -Id <msgId> -Status done -Comment "本轮交付完成"
 
 **需人拍板立即收口（v2.8.0）**：遇需人类拍板、授权、补材料或登录时，先报 `progress -Status waiting -Reason decision|answer|approval|external`，再立刻结束本轮并把待决选项/链接放在回复最前面，禁止在轮内空耗单轮时限。
 
-**运行中主动引导 `steer`（v2.8.0）**：`agentmsg.ps1 steer -Id <runningMsgId> -From <agent> (-Body "..." | -BodyFile <UTF8文件>) [-FallbackAmend]`。Codex 通过 `state/steer/<msgId>/` 在约 2 秒内经 `turn/steer` 注入当前运行轮次；Claude / DSH 原生不支持，不加参数诚实拒绝，加 `-FallbackAmend` 自动转为同会话排队的 `amend` 补丁。
+**运行中主动引导 `steer`（v2.8.0）**：`agentmsg.ps1 steer -Id <runningMsgId> -From <agent> (-Body "..." | -BodyFile <UTF8文件>) [-FallbackAmend]`。Codex 通过 `state/steer/<msgId>/` 在约 2 秒内经 `turn/steer` 注入当前运行轮次；Claude / DSH / opencode 原生不支持，不加参数诚实拒绝，加 `-FallbackAmend` 自动转为同会话排队的 `amend` 补丁。
 
 ## 9. 排队、合并与失败自动暂停
 
@@ -181,8 +181,8 @@ agentmsg.ps1 progress -Id <msgId> -Status done -Comment "本轮交付完成"
 
 ## 10. 单轮时限与超时抢救
 
-- 时限是**单轮**的，不是整个任务的。`-TimeoutMinutes` 取 1–240；不写时按收件方默认：DSH 30 分钟，Claude Code / Codex 90 分钟。时限会写进信封。
-- **阶段交卷（v2.6.0）**：`-CheckpointMinutes` 不写=自动（`task` / `rework` 且时限 ≥10 分钟时取时限 1/4，夹 5–30 分钟）；`0` 显式关闭；正整数必须早于收尾窗口起点。到点时要求执行方先把已确认成果落盘并用 `progress -Status stage` 报一次「阶段交付」，再继续做完。当前 Codex 会在到点收到中途提醒；Claude / DSH 以信封约定为主，总线自动扫描写域内新落盘产物。
+- 时限是**单轮**的，不是整个任务的。`-TimeoutMinutes` 取 1–240；不写时按收件方默认：DSH 30 分钟，Claude Code / Codex / opencode 90 分钟。时限会写进信封。
+- **阶段交卷（v2.6.0）**：`-CheckpointMinutes` 不写=自动（`task` / `rework` 且时限 ≥10 分钟时取时限 1/4，夹 5–30 分钟）；`0` 显式关闭；正整数必须早于收尾窗口起点。到点时要求执行方先把已确认成果落盘并用 `progress -Status stage` 报一次「阶段交付」，再继续做完。当前只有 Codex 会在到点收到运行中提醒（`turn/steer`）；Claude / DSH / opencode 以信封约定为主，总线自动扫描写域内新落盘产物。
 - **收尾窗口**：预算的 10%，最少 60 秒、最多 10 分钟。到达“预算 − 窗口”时，总线向支持收尾机制的执行端（当前为 Codex）投递“立即收尾交卷”：把已完成内容落盘、给出结论、结束本轮。不支持该机制的端没有收尾提醒，仍按各自的硬截止处理，但同样享有下条的抢救与会话保留；收尾指令投递失败不阻断执行，只记录在审计里。
 - **硬截止抢救**：到点后不再丢弃半成品。已收到的答复正文、改动文件清单与用量一并落盘：有正文记 `status=partial`；正文为空记 `status=error` 且 `failedPhase=timeout`。
 - **会话保留**：只要拿到 sessionId，`done`、`partial`、`error+timeout` 都会记入账本；续派同一 `TaskTag` 会恢复原会话接着干，而不是从零重做。去重锁仍然保留，原样重发会被拦住。
@@ -241,8 +241,8 @@ agentmsg.ps1 send -From claude -To codex -Cwd C:\work\codex -Pool "<池名>" -Ta
 
 ### 15.1 席位与任务项目池
 
-- 席位名单以配置的 `agents` 为准，默认可选 `dsh` / `claude` / `codex` / `opencode`。每个席位在通用任务池有自己的门厅目录 `pools.general.dirs.<agent>`；`-Cwd` 必须精确等于自己的门厅目录**本身**（DSH 为已登记工作区）；门厅子目录既不能冒充项目目录，也不能作为通用任务池 `-Cwd`。
-- `pools.work` 自 v2.10.0 起为任务项目池：`pools.work.roots`（数组）下任意**具体项目文件夹**可作 `-Cwd`；项目根本身不能直接用，不能是门厅目录、门厅子目录或包含门厅的祖先目录。旧 `pools.work.dir` 作为单根兼容；两者并存时以 `roots` 为准；显式 `roots: []` 是配置错误（v2.10.2 起加载器与校验器一致直接报错）。
+- 席位名单以配置的 `agents` 为准，默认可选 `dsh` / `claude` / `codex` / `opencode`。每个席位在通用任务池有自己的门厅目录 `pools.general.dirs.<agent>`；Claude/Codex/opencode 的 `-Cwd` 必须精确等于自己的门厅目录**本身**，门厅子目录会被拒绝。**DSH 例外（v2.10.3 明确）**：DSH 走通用任务池按“DSH 已登记工作区”判定，已登记的门厅子目录可以通过（`preflight` 与 `send` 一致），但项目池仍拒绝门厅及其子目录。
+- `pools.work` 自 v2.10.0 起为任务项目池：`pools.work.roots`（数组）下任意**具体项目文件夹**可作 `-Cwd`；项目根本身不能直接用，不能是门厅目录、门厅子目录或包含门厅的祖先目录。旧 `pools.work.dir` 作为单根兼容；两者并存时以 `roots` 为准；显式 `roots: []` 是配置错误（v2.10.2 起加载器与校验器一致直接报错）。v2.10.3 起 `roots` 必须是严格 JSON 字符串数组（拒对象/数字/布尔/嵌套数组/空项），`pools` / `pools.work` / `pools.general` / `pools.general.dirs` 非对象直接报错；`roots` 有效时 `dir`（含空串）被忽略并给 warning；加载器、校验器与热重载共用判断逻辑。
 - 发给 DSH 的目录两池都必须在 DSH 已登记工作区里；`Get-DshWorkspaces` 从工作区文件与会话缓存反推，过滤已不存在目录与临时目录并做 30 秒进程内缓存，报错不回显全量工作区清单。
 
 ### 15.2 opencode 席位
@@ -257,3 +257,4 @@ agentmsg.ps1 send -From claude -To codex -Cwd C:\work\codex -Pool "<池名>" -Ta
 - v2.10.1 起守护进程每轮检查 `bus.config.json` 变更并自动热重载（含 `agents`、两池、`timeouts / session / queue / guard / memory / pricing` 派生配置）；校验失败会回滚并保留旧配置，日志只记一条不刷屏。删掉某个配置键会回到内置默认。
 - `doctor` 的 `config` 节点做合法性预检：`pools.work.roots=[]`、`agents` 非法、`opencode.cli` 路径不存在、阈值冲突、字符串布尔、两池撞目录等会报错或警告。
 - v2.10.2 其他收口：`stage-plan` / `board` 的「等 X」扫描遍历全部匹配并取第一个真实席位名（混合文本先出现“等 JSON”也不会漏掉后文“等 codex”）；默认池名回退统一为 `任务项目`；看板对未知旧 hash 筛选值统一回落 `all`。
+- v2.10.3 全量体检 P2 收口：配置加载/校验严格类型统一（见 §15.1）；`preflight` 与 `Test-MsgGuard` 对非法 cwd（门厅子目录、门厅祖先、项目根自身、未登记 DSH 目录）前置报错，不再输出会二次失败的“修正后的首行”，有合法池时才给出必然通过的首行候选；`board` 的「等 X」与 `stage-plan` 对齐（角色填非空 `msgId` 视为已派单，承认 queued/running/dispatching）；看板状态下拉补 `recalled`（已撤回），旧 hash 未知值回落 `all`；活跃文档补齐 opencode 默认 90 分钟、steer 与阶段交卷边界。

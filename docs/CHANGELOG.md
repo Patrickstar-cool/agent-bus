@@ -4,10 +4,20 @@
 
 格式：`版本 — 一句话结论`，下面列用户能感知的变化。
 
+## v2.10.3 — full audit P2 closure
+
+- **Config loader/validator unified and strict**: `pools.work.roots` must be a JSON array of non-empty strings; objects, numbers, booleans, nested arrays, empty items and an empty array are rejected identically by `Initialize-BusConfig`, daemon hot reload and `Test-BusConfig`. `pools` / `pools.work` / `pools.general` / `pools.general.dirs` must be JSON objects; non-objects are config errors instead of silently falling back to defaults. When `roots` is valid, `roots` wins and `dir` (including an empty string) is ignored with a warning; without `roots`, an explicit empty `dir` still errors.
+- **Preflight DSH hall exception and error wording**: `preflight` / `Test-MsgGuard` / `Test-BusPoolTarget` agree that a registered DSH workspace is valid for the general pool (including a hall subdirectory), while task-project pool errors no longer claim the general pool only accepts the hall directory itself for DSH.
+- **No more self-defeating "corrected first line"**: `preflight` and `Test-MsgGuard` pre-check invalid cwd cases (hall subdirectories, hall ancestors, the project root itself, unregistered DSH directories) and only suggest a first line when a legal pool exists for the recipient; illegal cwd cases return the concrete directory error without a suggestion that would fail again.
+- **Board `等 X` + `msgId` alignment**: `agentbus-board.ps1` now treats a non-empty role `msgId` as proof of dispatch, matching `stage-plan`, and recognizes `queued` / `running` / `dispatching`.
+- **Dashboard `recalled` filter**: the status dropdown includes `recalled` ("已撤回") so `#status=recalled` no longer leaves the select blank; old `#pool=工作任务` still safely falls back to `all`.
+- **Active docs opencode parity**: `docs/PROTOCOL.md`, `docs/TROUBLESHOOTING.md` and their English editions now list opencode's 90-minute default, steer fallback and stage hand-in boundary; runtime README and skills updated to match.
+- **Backup/rollback hygiene**: this release's backup manifest uses normalized `files\NN_...` paths; prior backups were not rewritten; rollback notes cover the deleted legacy work directory, new files not removed by rollback, the replayed backup item and CHANGELOG-only opensource sync backup.
+
 ## v2.10.2 — independent verification P2 closure
 
 - **`stage-plan` / `board` "等 X" scan**: now walks every match and takes the first name that is a configured seat (an earlier "等 JSON" no longer hides a later "等 codex").
-- **Config loader and validator aligned**: an explicit `pools.work.roots: []`, empty item or non-array now makes `Initialize-BusConfig` throw, matching `Test-BusConfig` instead of silently falling back to legacy `dir`; an explicit empty `pools.work.dir` also errors.
+- **Config loader and validator aligned**: an explicit `pools.work.roots: []`, empty item or invalid root value now makes `Initialize-BusConfig` throw, matching `Test-BusConfig` instead of silently falling back to legacy `dir`; an explicit empty `pools.work.dir` also errors (v2.10.3 completes this with strict JSON array/item type checks and non-object pool checks).
 - **Hall boundary and errors**: hall subdirectories are rejected cleanly in both pools (the work-pool error no longer tells you to switch to general only to be rejected there); task-project pool now also rejects any ancestor directory containing a seat hall.
 - **Defaults and dashboard filters**: built-in fallback pool name changed from the legacy name to `任务项目`; dashboard `readHash` normalizes unknown agent/status/pool values to `all` so old bookmarks do not produce a blank filter or empty board.
 - **opencode final rescan hardening**: `Read-TextShared` reports read success; `-Final` resets and rescans only after a successful non-empty read, otherwise it keeps polled state and logs a warning.

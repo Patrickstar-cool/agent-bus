@@ -1,4 +1,4 @@
-# v2.10.2 — opencode fourth seat, task-project pools, config hot reload & hardening
+# v2.10.3 — full audit P2 closure
 
 ## 中文
 
@@ -19,17 +19,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 - Windows 10 / 11，PowerShell 5.1 或 7
 - 至少一个：Claude Code CLI、Codex CLI（+ Python 3）、DSH 桌面端（需配套插件 [dsh-external-dispatch](https://github.com/Patrickstar-cool/dsh-external-dispatch)）、opencode（桌面版自带 `opencode-cli` 或 PATH 中可执行）
 
-### 相对 v2.9.1 的新增（v2.10.0 / v2.10.1 / v2.10.2）
+### 相对 v2.10.2 的修复（2027-01-01 全量体检 8 项 P2）
 
-- **opencode 第四席位（v2.10.0）**：
-  - 新增 `engine/run-opencode.ps1`，调用 `opencode-cli run --standalone --format json --model ... [--session ...] [--auto]`；正文走 stdin，NDJSON 事件流解析，支持会话续聊、超时 `partial` 回传、token/缓存/429 审计。
-  - 权限隔离通过临时 `OPENCODE_CONFIG` 注入，不污染项目目录：只读任务**首条 `* deny` 默认拒绝** + `external_directory: deny`，仅放行 `read / glob / grep / skill`；写任务必须 `-WriteScope`，`edit` 按写域白名单 fail-closed，单文件写域同时放行精确路径与 `/*`；`shell` 放行但 shell 写文件不进 `touchedFiles`、写域外改动不可见（与 Claude Bash 同级边界）。
-  - `deliver-one.ps1`、`lib.ps1`、`agentmsg.ps1`、`doctor` 与安装器全面支持 `opencode`、`opencode.model`、`opencode.cli`。
-- **任务项目池（v2.10.0）**：`pools.work` 从单一共享目录升级为**任务项目池**——`pools.work.roots` 是一个或多个项目根目录，根下的**具体项目文件夹**可直接作 `-Cwd`，所有席位都可进入同一项目目录协作；各席位门厅仍归通用任务池（`pools.general.dirs.<agent>`，精确匹配门厅目录本身）。旧 `pools.work.dir` 仍兼容为单根。
-- **按需派单**：工作包是拆活单位，按需选择席位，不再要求每个席位都有着落；工作包 `id` 可用于 `dependsOn`，并兼容旧席位名写法。
-- **配置热重载与预检（v2.10.1 起）**：守护每轮检查 `bus.config.json` 变更并自动热重载（含 `agents`、两池、`timeouts / session / queue / guard / memory / pricing` 派生项）；配置写坏只记一条日志并保留旧配置。`doctor` 的 `config` 节点做 JSON/未知键/严格布尔/阈值/目录/两池防撞预检。
-- **v2.10.1 稳定性修复**：修复 opencode NDJSON 跨轮询游标丢事件；opencode 权限默认拒绝并补 `external_directory`；resume 失效判定加“未开工+明确会话不存在”守卫防双跑；任务项目池对发给 DSH 的目录也校验工作区；`Get-DshWorkspaces` 过滤不存在/临时目录、加 30 秒缓存、报错不回显本机路径清单；项目根不能当 `-Cwd`，门厅及子目录不能冒充项目目录；非零退出有正文记 `partial`、仅真实限流 retry 计 429、临时文件始终清理。
-- **v2.10.2 复验收口**：`Initialize-BusConfig` 对显式 `roots=[]`/空项/非数组直接报错（与 `Test-BusConfig` 同口径）；门厅子目录两池都明确拒绝（不再误导换池）；任务项目池新增拒绝“包含门厅的祖先目录”；默认池名回退统一为「任务项目」；opencode 终态重扫先确认读取成功且非空再清空状态。
+- **配置加载/校验严格化**：`pools.work.roots` 必须是 JSON 字符串数组（对象、数字、布尔、嵌套数组、空项、空数组一律报错）；`pools` / `pools.work` / `pools.general` / `pools.general.dirs` 非对象报配置错误；`roots` 有效时 `dir`（含空串）被忽略并给 warning，无 `roots` 时空 `dir` 仍报错；加载器、校验器与守护热重载共用同一判断逻辑。
+- **DSH 门厅子目录例外**：`preflight` 与 `send` 统一按真实规则判定——DSH 已登记工作区走通用任务池（包括其门厅子目录）；项目池拒绝门厅子目录的报错文案不再声称“通用池只接受门厅目录本身”。
+- **不再输出会二次失败的“修正后的首行”**：门厅子目录、门厅祖先、项目根自身、未登记 DSH 目录等非法 cwd 情形前置报具体目录错误；只有存在合法池时才给出必然能通过 `send` 的首行候选。
+- **任务板对齐**：`agentbus-board.ps1` 对“等 X + 显式 msgId”与 `stage-plan` 一致（非空 `msgId` 视为已派单，承认 `queued/running/dispatching`）。
+- **看板 `recalled` 下拉**：状态筛选补「已撤回」option，`validStatus` 的每个值都有对应下拉项；旧 `#pool=工作任务` 仍安全回落 `all`。
+- **活跃文档补齐**：`docs/PROTOCOL.md`、`docs/TROUBLESHOOTING.md` 及英文对应文档补 opencode 默认 90 分钟、steer 与阶段交卷边界；README、CONFIG、技能同步更新。
+- **备份/回滚边界**：新版本备份 manifest 的 `backupFile` 统一为 `files\NN_...` 单反斜杠；历史备份不改；回滚注意事项写入文档（v2.10.0 旧配置目录已删、回退不自动删新增 `run-opencode.ps1`/`opencode\`、第 18 条为会话重放补备份、opensource-sync 仅含 CHANGELOG）。
+
+> v2.10.0–v2.10.2 的新增（opencode 第四席位、任务项目池、按需派单、配置热重载、权限默认拒绝与终态重扫保护等）继续保留，详见 `docs/CHANGELOG.md`。
 
 ### 升级
 
@@ -54,14 +54,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 Requirements: Windows 10/11, PowerShell 5.1+, and at least one agent CLI (Claude Code, Codex + Python 3, DSH desktop with the companion plugin, or opencode desktop/CLI). State lives in `%USERPROFILE%\.agent-bus`; upgrades never touch it.
 
-### New since v2.9.1 (v2.10.0 + v2.10.1 + v2.10.2)
+### Fixed since v2.10.2 (full audit, 8 P2 items)
 
-- **opencode fourth seat (v2.10.0)**: new `engine/run-opencode.ps1` runs `opencode-cli` in standalone JSON mode, feeds the task body via stdin, parses NDJSON events, supports session resume and timeout `partial` salvage, and records token/cache/429 audit. Permissions are injected via a temporary `OPENCODE_CONFIG`: read-only starts with `* deny` + `external_directory: deny` and allows only `read/glob/grep/skill`; write tasks require `-WriteScope`, `edit` is a fail-closed path allowlist (single-file scopes allow exact path + `/*`), and `shell` is allowed with the documented boundary that shell-written files do not enter `touchedFiles` and out-of-scope changes are invisible (same level as Claude Bash).
-- **Task-project pool (v2.10.0)**: `pools.work` becomes a task-project pool — `pools.work.roots` lists one or more project roots and any concrete project folder under a root is a valid `-Cwd`; every selected agent can work in the same project folder. Per-seat halls in `pools.general.dirs` remain exact-match targets for general tasks. Legacy `pools.work.dir` is still accepted as a single root.
-- **On-demand dispatch**: work packages are the unit of planning; only seats actually needed are dispatched, and `dependsOn` accepts work-package ids while staying compatible with legacy seat-name references.
-- **Config hot reload & preflight (v2.10.1+)**: the daemon watches `bus.config.json` every loop and hot-reloads it (including `agents`, both pools and derived `timeouts / session / queue / guard / memory / pricing`); invalid config logs one line and keeps the previous settings. `doctor` preflights JSON, unknown keys, strict booleans, thresholds, directories and pool collisions.
-- **v2.10.1 hardening**: fixed opencode NDJSON cross-poll dropped events; default-deny permissions with `external_directory: deny`; resume fallback guarded by "nothing started + explicit missing session"; DSH workspace validation in both pools; `Get-DshWorkspaces` filters missing/temp dirs, caches 30s and stops dumping the full local workspace list in errors; project root itself cannot be `-Cwd`, halls/subdirectories cannot impersonate project folders; non-zero exit with text becomes `partial/exit`; only real rate-limit retries count; temp files always cleaned.
-- **v2.10.2 verification closures**: explicit `pools.work.roots: []` (or empty item/non-array) now fails in `Initialize-BusConfig` just like `Test-BusConfig`; hall subdirectories are rejected clearly in both pools; task-project pool also rejects ancestors containing a seat hall; fallback pool name is now `任务项目`; opencode final rescan resets state only after a successful non-empty read.
+- **Strict, unified config validation**: `pools.work.roots` must be a JSON array of non-empty strings (objects, numbers, booleans, nested arrays, empty items and an empty array are errors); `pools` / `pools.work` / `pools.general` / `pools.general.dirs` must be JSON objects; when `roots` is valid it wins and `dir` (including an empty string) is ignored with a warning, while an empty `dir` without `roots` still errors. Loader, validator and daemon hot reload share the same logic.
+- **DSH hall-subdirectory exception**: `preflight` and `send` now agree — a registered DSH workspace is valid for the general pool (including a hall subdirectory); the task-project pool error no longer claims the general pool only accepts the hall directory itself for DSH.
+- **No self-defeating "corrected first line"**: invalid cwd cases (hall subdirectories, hall ancestors, the project root itself, unregistered DSH directories) are reported up front with the concrete directory error; a first-line candidate is only printed when a legal pool exists.
+- **Board alignment**: `agentbus-board.ps1` matches `stage-plan` on "等 X" + explicit `msgId` (non-empty `msgId` counts as dispatched) and recognizes `queued` / `running` / `dispatching`.
+- **Dashboard `recalled` filter**: the status dropdown includes `recalled` ("已撤回") so every normalized value has a matching option; old `#pool=工作任务` still falls back to `all`.
+- **Docs parity**: `docs/PROTOCOL.md`, `docs/TROUBLESHOOTING.md` and their English editions now cover opencode's 90-minute default, steer fallback and stage hand-in boundary; README, CONFIG and the skill are updated too.
+- **Backup/rollback hygiene**: new backup manifests use normalized `files\NN_...` paths; historical backups are untouched; rollback caveats are documented (the deleted legacy work directory in the v2.10.0 backup, new files not removed by rollback, the replayed backup item, and the CHANGELOG-only opensource-sync backup).
+
+> Additions from v2.10.0–v2.10.2 (opencode fourth seat, task-project pools, on-demand dispatch, config hot reload, default-deny permissions, final rescan protection, etc.) remain in place; see `docs/CHANGELOG.md`.
 
 ### Upgrade
 

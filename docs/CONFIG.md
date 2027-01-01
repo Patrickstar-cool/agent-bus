@@ -49,8 +49,8 @@
 | `version` | int | `1` | 配置格式版本，目前只用 1 |
 | `agents` | string[] | 四者全开 | 允许出现在 `-From` / `-To` 里的身份：`dsh` / `claude` / `codex` / `opencode`；写进来的必须是你真有的 |
 | `pools.work.name` | string | `任务项目` | 任务项目池的名字，正文首行 `【池】<名字>｜目标目录 <路径>` 要一致 |
-| `pools.work.roots` | string[] | —（见下） | 首选：项目根白名单（可多个）。项目目录必须是某个根之下的**具体子文件夹**；**不能直接用项目根本身**，也不能是门厅/门厅子目录/包含任一门厅的祖先目录 |
-| `pools.work.dir` | string | `~\agent-bus\shared` | 旧版单根兼容字段（视为单根）；同时写 `roots` 与 `dir` 时以 `roots` 为准；显式 `roots: []` 属于配置错误（v2.10.2 起加载器与校验器同口径直接报错） |
+| `pools.work.roots` | string[] | —（见下） | 首选：项目根白名单（可多个，必须是 JSON 字符串数组；对象、数字、布尔、嵌套数组、空项、空数组都报配置错误）。项目目录必须是某个根之下的**具体子文件夹**；**不能直接用项目根本身**，也不能是门厅/门厅子目录/包含任一门厅的祖先目录 |
+| `pools.work.dir` | string | `~\agent-bus\shared` | 旧版单根兼容字段（视为单根）；同时写 `roots` 与 `dir` 时以 `roots` 为准（`roots` 有效时 `dir` 即使是空串也被忽略并给 warning）；没有 `roots` 时显式 `dir: ""` 报配置错误。v2.10.3 起加载器、校验器与热重载共用同一判断逻辑 |
 | `pools.general.name` | string | `通用任务` | 各 Agent 通用任务池的名字 |
 | `pools.general.dirs.<agent>` | string | `~\agent-bus\<agent>` | 该 Agent 的通用任务门厅目录；`-Cwd` 必须是门厅目录**本身**（精确匹配，不接受门厅子目录）。`<agent>` 支持 `dsh` / `claude` / `codex` / `opencode` |
 | `hubDir` | string/null | `null` | 可选：人类控制台/档案目录。留空则 `doctor` 跳过看板相关检查 |
@@ -69,7 +69,7 @@
 | `opencode.model` | string | `opencode-go/deepseek-v4.1-flash` | opencode 席位使用的模型（必须显式传给 `opencode-cli --model`） |
 | `opencode.cli` | string | 留空自动查找 | `opencode-cli.exe` 路径；留空按桌面版安装目录 / CLI 缓存 / PATH 自动查找（可留空，不再报 warning） |
 
-> **配置预检（v2.9.0 起；v2.10.x 扩展）**：`agentmsg.ps1 doctor` 在 `config` 节点校验 `bus.config.json`：JSON 完整性、未知键（`unknownKeys`）、严格布尔值、阈值冲突、目录存在性、两池防撞、`agents` 合法值（四席位）、`opencode.model/cli`、`pools.work.roots` 非空数组与类型。严重错误入 `issues`（`ERROR`），拼错键/缺目录/阈值风险入 `warnings`（至少 `WARN`）。
+> **配置预检（v2.9.0 起；v2.10.x 扩展）**：`agentmsg.ps1 doctor` 在 `config` 节点校验 `bus.config.json`：JSON 完整性、未知键（`unknownKeys`）、严格布尔值、阈值冲突、目录存在性、两池防撞、`agents` 合法值（四席位）、`opencode.model/cli`、`pools.work.roots` 必须是字符串数组且每项为非空字符串，`pools` / `pools.work` / `pools.general` / `pools.general.dirs` 必须是 JSON 对象（类型错误直接入 error）。严重错误入 `issues`（`ERROR`），拼错键/缺目录/阈值风险入 `warnings`（至少 `WARN`）。`Initialize-BusConfig` / 守护热重载与 `Test-BusConfig` 共用同一判断逻辑（v2.10.3）。
 
 > `【池】`、`｜` 和 `目标目录` 是引擎逐字匹配的关键字，必须保留中文；只有池名和路径由你决定。
 
@@ -78,7 +78,7 @@
 总线不让你把任务随便扔到任意目录，必须声明"这活属于哪个池"：
 
 - **任务项目池（work）**：以任务项目文件夹为中心（v2.10.0 起）。`pools.work.roots` 是一个或多个项目根目录，任选根下的一个**具体项目文件夹**作为 `-Cwd`；所有被选中的 Agent 都可以在同一个项目目录里协作。项目根本身不能直接用，门厅目录/门厅子目录/包含门厅的祖先目录也不能冒充项目目录。
-- **通用任务池（general）**：每个 Agent 一个门厅目录，各干各的杂活。`-Cwd` 必须是自己的门厅目录**本身**（精确匹配；门厅子目录会被明确拒绝，不会误导你换池）。DSH 的目标目录须为已登记工作区（两池皆同）。
+- **通用任务池（general）**：每个 Agent 一个门厅目录，各干各的杂活。`-Cwd` 必须是自己的门厅目录**本身**（精确匹配；Claude/Codex/opencode 的门厅子目录会被明确拒绝，不会误导你换池）。DSH 的目标目录须为已登记工作区（两池皆同）；**DSH 例外（v2.10.3 起）**：DSH 走通用任务池时已登记的门厅子目录也可以（`preflight` 与 `send` 一致放行），但项目池仍拒绝。
 
 落在哪个池会被校验：把门厅目录写成任务项目池的名字、把项目目录写成通用池的名字，都会被 `串池拦截` 或边界校验直接拒单。这是为了防"文件写到一半发现改的不是同一份"或"项目目录覆盖了通用门厅"。
 
@@ -103,6 +103,8 @@
 | `未知 Agent 'xxx'` | `agents` 里写了 `dsh`/`claude`/`codex`/`opencode` 之外的值 | 删掉；目前只支持这四个 |
 | `agents 至少保留一个` | 数组是空的 | 至少留一个 |
 | `pools.work.roots 不能为空数组` | 显式写了 `"roots": []` | 写至少一个项目根目录（如 `["C:\\work"]`），或删掉 `roots` 使用旧 `dir` |
+| `pools.work.roots 必须是路径字符串数组` / `第 N 项必须是路径字符串` | `roots` 写成了对象、数字、布尔、嵌套数组，或数组里混入非字符串/空项 | 改成纯字符串数组，如 `["C:\\work"]` |
+| `pools 必须是 JSON 对象` / `pools.work 必须是 JSON 对象` / `pools.general 必须是 JSON 对象` | 把池配置写成了字符串等非对象类型 | 按示例恢复为 `pools.work` / `pools.general` 对象 |
 | `任务项目池的 -Cwd 必须是项目根之下的具体项目文件夹…` | 把项目根本身当项目目录 | 写根下面的具体项目文件夹 |
 | `该目录位于 … 门厅目录之内；门厅子目录不能作为 -Cwd` | 把门厅子目录当 cwd | 改用门厅目录本身或任务项目目录 |
 | `该目录包含 … 门厅目录…不能作为任务项目池 -Cwd` | 选了包含门厅的祖先目录 | 改选更具体的项目文件夹 |
